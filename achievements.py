@@ -174,27 +174,30 @@ def _match_title(raw_text: str, ach_names: List[str], ach_set: set) -> Optional[
     if _ISLAND_ICONS_RE.match(clean):
         return '(island name) Icons'
 
-    # Fuzzy suffix check for "<Island Name> Miles!" and "<Island Name> Icons".
-    parts = clean.split()
-    if len(parts) >= 2:
-        last = parts[-1].lower()
-        if fuzz.ratio(last, 'miles!') >= 60.0 or fuzz.ratio(last, 'miles') >= 65.0:
-            return '(island name) Miles!'
-        if fuzz.ratio(last, 'icons') >= 60.0:
-            return '(island name) Icons'
-
     # Strip trailing 1-2 char icon artifacts (e.g. Bug-Off! bug icon / Fishing Tourney! fish icon).
     trimmed = re.sub(r'([!?])\s+\S{1,3}$', r'\1', clean)
     if trimmed in ach_set:
         return trimmed
 
     cands = process.extract(trimmed, ach_names, scorer=fuzz.ratio, limit=2, score_cutoff=62.0)
-    if not cands:
-        return None
-    best_name, best_score, _ = cands[0]
-    second_score = cands[1][1] if len(cands) > 1 else 0.0
-    if best_score >= 80.0 or (best_score - second_score) >= 8.0:
-        return best_name
+    if cands:
+        best_name, best_score, _ = cands[0]
+        second_score = cands[1][1] if len(cands) > 1 else 0.0
+        if best_score >= 80.0 or (best_score - second_score) >= 8.0:
+            return best_name
+
+    # Fuzzy suffix fallback for "<Island Name> Miles!" and "<Island Name> Icons".
+    parts = clean.split()
+    if len(parts) >= 2:
+        last = parts[-1].lower()
+        if (
+            fuzz.ratio(last, 'miles!') >= 60.0
+            or fuzz.ratio(last, 'miles') >= 65.0
+            or (last.endswith('!') and fuzz.ratio(last, 'miles!') >= 54.0)
+        ):
+            return '(island name) Miles!'
+        if fuzz.ratio(last, 'icons') >= 60.0:
+            return '(island name) Icons'
     return None
 
 

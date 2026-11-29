@@ -263,6 +263,46 @@ def _sanitize_unmatched(raw: object) -> list[str]:
     return cleaned
 
 
+VALID_WEBSCAN_DECODERS = frozenset({'webcodecs', 'htmlvideo', 'image'})
+
+
+def _parse_client_env(user_agent: str) -> str:
+    """Coarse, non-PII '<Browser> / <OS>' label derived from User-Agent."""
+    ua = user_agent or ''
+    if not ua:
+        return ''
+    if 'iPhone' in ua or 'iPad' in ua or 'iPod' in ua:
+        os_name = 'iOS'
+    elif 'Android' in ua:
+        os_name = 'Android'
+    elif 'Windows' in ua:
+        os_name = 'Windows'
+    elif 'Mac OS X' in ua or 'Macintosh' in ua:
+        os_name = 'macOS'
+    elif 'CrOS' in ua:
+        os_name = 'ChromeOS'
+    elif 'Linux' in ua:
+        os_name = 'Linux'
+    else:
+        os_name = 'Other'
+
+    if 'CriOS/' in ua:
+        browser = 'Chrome'
+    elif 'FxiOS/' in ua or 'Firefox/' in ua:
+        browser = 'Firefox'
+    elif 'Edg/' in ua or 'EdgiOS/' in ua or 'EdgA/' in ua:
+        browser = 'Edge'
+    elif 'OPR/' in ua or 'OPT/' in ua:
+        browser = 'Opera'
+    elif 'Chrome/' in ua or 'Chromium/' in ua:
+        browser = 'Chrome'
+    elif 'Safari/' in ua:
+        browser = 'Safari'
+    else:
+        browser = 'Other'
+    return f'{browser} / {os_name}'
+
+
 def _validate_webscan_submission(payload: dict) -> tuple[ScanResult, dict]:
     """Validate a browser-native scan payload against canonical DB allowlists."""
     if not isinstance(payload, dict):
@@ -364,12 +404,18 @@ def _validate_webscan_submission(payload: dict) -> tuple[ScanResult, dict]:
         unmatched=unmatched,
         details=details,
     )
+    decoder = str(payload.get('decoder') or '').strip().lower()
+    if decoder not in VALID_WEBSCAN_DECODERS:
+        decoder = ''
     meta = {
         'requested_locale': requested_locale,
         'for_sale': bool(payload.get('for_sale', False)),
         'media_kind': 'image' if payload.get('media_kind') == 'image' else 'video',
         'file_bytes': max(0, min(100_000_000, int(payload.get('file_bytes') or 0))),
         'duration_ms': max(0, min(600_000, int(payload.get('duration_ms') or 0))),
+        'decoder': decoder,
+        'decode_ms': max(0, min(600_000, int(payload.get('decode_ms') or 0))),
+        'infer_ms': max(0, min(600_000, int(payload.get('infer_ms') or 0))),
     }
     return scan_result, meta
 
@@ -880,6 +926,10 @@ def create_app(
                     'unmatched_text': '\n'.join(unmatched),
                     'result_hash': key_hash,
                     'client_ip': client_ip,
+                    'client_env': _parse_client_env(request.headers.get('User-Agent', '')),
+                    'decoder': meta['decoder'],
+                    'decode_ms': meta['decode_ms'],
+                    'infer_ms': meta['infer_ms'],
                 })
             except Exception:
                 logging.warning('on_webscan_event failed on submit.', exc_info=True)
@@ -924,13 +974,18 @@ def create_app(
         if _UNSAFE_SUBSTR_RE.search(raw_err):
             raw_err = 'Browser scan error'
         duration_ms = max(0, min(600_000, int(payload.get('duration_ms') or 0)))
+        decode_ms = max(0, min(600_000, int(payload.get('decode_ms') or 0)))
+        infer_ms = max(0, min(600_000, int(payload.get('infer_ms') or 0)))
+        decoder = str(payload.get('decoder') or '').strip().lower()
+        if decoder not in VALID_WEBSCAN_DECODERS:
+            decoder = ''
         file_bytes = max(0, min(100_000_000, int(payload.get('file_bytes') or 0)))
         media_kind = 'image' if payload.get('media_kind') == 'image' else 'video'
 
         _record_rate_limit(webscan_event_timestamps, client_ip)
         logging.info(
-            'WEB_NATIVE_EVENT status=%s mode=%s duration_ms=%d error=%r',
-            status, mode or '-', duration_ms, raw_err,
+            'WEB_NATIVE_EVENT status=%s mode=%s duration_ms=%d decoder=%s error=%r',
+            status, mode or '-', duration_ms, decoder or '-', raw_err,
         )
         if on_webscan_event is not None:
             try:
@@ -948,6 +1003,10 @@ def create_app(
                     'unmatched_count': 0,
                     'error_message': raw_err,
                     'client_ip': client_ip,
+                    'client_env': _parse_client_env(request.headers.get('User-Agent', '')),
+                    'decoder': decoder,
+                    'decode_ms': decode_ms,
+                    'infer_ms': infer_ms,
                 })
             except Exception:
                 logging.warning('on_webscan_event failed on event.', exc_info=True)
