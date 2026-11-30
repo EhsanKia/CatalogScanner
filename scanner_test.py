@@ -645,6 +645,42 @@ class ScannerTest(absltest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'Failed to match achievements'):
             achievements.match_achievements([noise_card])
 
+    def test_storage_blank_spinner_and_dedupe_guards(self):
+        import storage
+        # 1. Solid cream empty tile and yellow loading spinner are rejected by _remove_blanks.
+        solid_cream = numpy.full((100, 100, 3), (221, 243, 245), dtype=numpy.uint8)
+        spinner = solid_cream.copy()
+        # 8 pale yellow dots in a ring (BGR: low B, high G/R, matching real spinner b_std ~14.5)
+        for angle in range(0, 360, 45):
+            rad = numpy.deg2rad(angle)
+            cy, cx = int(50 + 18 * numpy.sin(rad)), int(50 + 18 * numpy.cos(rad))
+            spinner[cy - 2:cy + 3, cx - 2:cx + 3] = (105, 232, 244)
+        # Pale white item (neutral gray outline) and Halo (bright saturated ring, minB < 75) must be kept.
+        pale_item = solid_cream.copy()
+        pale_item[30:70, 30:70] = (232, 234, 236)
+        pale_item[30:34, 30:70] = (195, 197, 200)
+        halo_like = solid_cream.copy()
+        halo_like[28:72, 28:72] = (60, 236, 245)
+        halo_like[36:64, 36:64] = (221, 243, 245)
+
+        kept = storage._remove_blanks([solid_cream, spinner, pale_item, halo_like])
+        self.assertEqual(len(kept), 2)
+
+        # 2. Single noisy top-border row (< 3 separator pixels) must be ignored by _parse_frame.
+        noisy_roi = numpy.full((525, 1056, 3), (221, 243, 245), dtype=numpy.uint8)
+        noisy_roi[1, :] = (205, 225, 230)
+        self.assertEqual(list(storage._parse_frame(noisy_roi)), [])
+
+        # 3. _is_duplicate_row upgrades a faded row to a sharper cursor-free row.
+        faded_tile = numpy.full((100, 100, 3), (221, 243, 245), dtype=numpy.uint8)
+        faded_tile[25:75, 25:75] = (200, 220, 225)
+        sharp_tile = numpy.full((100, 100, 3), (221, 243, 245), dtype=numpy.uint8)
+        sharp_tile[25:75, 25:75] = (175, 195, 200)
+        all_rows = [faded_tile.copy() for _ in range(8)]
+        new_row = [sharp_tile.copy() for _ in range(8)]
+        self.assertTrue(storage._is_duplicate_row(all_rows, new_row))
+        self.assertEqual(int(all_rows[0][50, 50, 0]), 175)
+
 
 class ScannerExtraTest(parameterized.TestCase):
 

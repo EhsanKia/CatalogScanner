@@ -18,6 +18,9 @@ BG_COLOR = (69, 198, 246)
 # The center color for an empty storage slot (BGR).
 BLANK_COLOR = (192, 230, 242)
 
+# The solid cream background color of the storage grid (BGR).
+CREAM_BG_COLOR = numpy.array((221.0, 243.0, 245.0), dtype=numpy.float32)
+
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _STORAGE_ONNX_PATH = os.path.join(_BASE_DIR, 'models', 'acnh_storage_fp16.onnx')
 _STORAGE_DB_PATH = os.path.join(_BASE_DIR, 'models', 'acnh_storage_db.npz')
@@ -225,7 +228,9 @@ def _parse_frame(frame: numpy.ndarray) -> Iterator[List[numpy.ndarray]]:
 
     thresh = cv2.threshold(cv2.hconcat(cols), 236, 255, 0)[1]
     separators = list(numpy.nonzero(thresh.mean(axis=1) < 240)[0])
-    if not separators:
+    # Require at least 3 separator pixels so a single noisy top-border row
+    # during fast scrolling cannot produce a misaligned grid phase.
+    if len(separators) < 3:
         return
 
     # Normalize row lines using circular mean modulo row height (127px).
@@ -243,12 +248,18 @@ def _parse_frame(frame: numpy.ndarray) -> Iterator[List[numpy.ndarray]]:
         yield [frame[y + 13:y + 113, x + 16:x + 116] for x in x_positions]
 
 
+def _row_contrast(row_concat: numpy.ndarray) -> float:
+    """Returns mean absolute deviation from the cream background (higher = more opaque/sharper)."""
+    return float(numpy.abs(row_concat.astype(numpy.float32) - CREAM_BG_COLOR).mean())
+
+
 def _is_duplicate_row(all_rows: List[numpy.ndarray], new_row: List[numpy.ndarray]) -> bool:
     """Checks if the new row is the same as the previously seen rows."""
     if not new_row or len(all_rows) < len(new_row):
         return False
 
     new_concat = cv2.hconcat(new_row)
+    new_has_cursor = bool(new_concat[-5:].min() < 50)
     # Checks the last 4 rows for similarities to the newly added row.
     for ind in [slice(-8, None), slice(-16, -8), slice(-24, -16), slice(-32, -24)]:
         old_slice = all_rows[ind]
@@ -256,23 +267,49 @@ def _is_duplicate_row(all_rows: List[numpy.ndarray], new_row: List[numpy.ndarray
             continue
         old_concat = cv2.hconcat(old_slice)
         if cv2.absdiff(new_concat, old_concat).mean() < 12:
-            # If the old version had a cursor in it, replace with new row.
-            if old_concat[-5:].min() < 50:
+            old_has_cursor = bool(old_concat[-5:].min() < 50)
+            # Upgrade row if the old version had a cursor or was mid-fade (lower contrast).
+            if old_has_cursor and not new_has_cursor:
                 all_rows[ind] = new_row
+            elif not old_has_cursor and not new_has_cursor:
+                if _row_contrast(new_concat) > _row_contrast(old_concat) + 1.0:
+                    all_rows[ind] = new_row
             return True
 
     return False
 
 
+def _is_blank_or_spinner(icon: numpy.ndarray) -> bool:
+    """Returns True for empty storage slots (dotted or solid cream) and yellow loading spinners."""
+    center_color = icon[40:60, 40:60].mean(axis=(0, 1))
+    if numpy.linalg.norm(center_color - BLANK_COLOR) < 12:
+        return True
+
+    mean_bgr = icon.mean(axis=(0, 1))
+    if (
+        abs(float(mean_bgr[2]) - 245.0) < 15.0
+        and abs(float(mean_bgr[1]) - 243.0) < 15.0
+        and abs(float(mean_bgr[0]) - 221.0) < 18.0
+    ):
+        b_std, g_std, r_std = (float(v) for v in icon.std(axis=(0, 1)))
+        # Solid cream empty space below the last row or a faint fading spinner.
+        if r_std < 2.2 and g_std < 2.2 and b_std < 3.5:
+            return True
+        # Bright yellow loading spinner: pure yellow dots on cream (high B std, flat R/G).
+        if (
+            r_std < 3.2
+            and g_std < 3.2
+            and 3.5 <= b_std <= 18.0
+            and b_std > 3.5 * max(r_std, g_std, 0.1)
+            and int(icon[:, :, 0].min()) >= 75
+        ):
+            return True
+    return False
+
+
 def _remove_blanks(all_icons: List[numpy.ndarray]) -> List[numpy.ndarray]:
-    """Removes all tiles that show empty storage slots."""
-    filtered_icons = []
-    for icon in all_icons:
-        center_color = icon[40:60, 40:60].mean(axis=(0, 1))
-        if numpy.linalg.norm(center_color - BLANK_COLOR) < 12:
-            continue
-        filtered_icons.append(icon)
-    return filtered_icons
+    """Removes all tiles that show empty storage slots or loading spinners."""
+    return [icon for icon in all_icons if not _is_blank_or_spinner(icon)]
 
 
 if __name__ == '__main__':
