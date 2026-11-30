@@ -200,8 +200,14 @@ class WebscanParityTest(unittest.TestCase):
     def test_parity_catalog_for_sale(self):
         self._assert_parity('examples/catalog.mp4', 'catalog', for_sale=True)
 
+    def test_parity_wardell(self):
+        self._assert_parity('examples/extra/catalog_wardell.mp4', 'wardell')
+
     def test_parity_recipes(self):
         self._assert_parity('examples/recipes.mp4', 'recipes')
+
+    def test_parity_recipes_workbench(self):
+        self._assert_parity('examples/extra/recipes_wood.mp4', 'recipes')
 
     def test_parity_critters(self):
         self._assert_parity('examples/critters.mp4', 'critters')

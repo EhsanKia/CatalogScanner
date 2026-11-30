@@ -8,6 +8,7 @@ import music
 import reactions
 import recipes
 import storage
+import wardell
 
 import cv2
 
@@ -21,6 +22,7 @@ MIN_FRAME_HEIGHT = 472
 SCANNERS: Dict[str, Any] = {
     'achievements': achievements,
     'catalog': catalog,
+    'wardell': wardell,
     'recipes': recipes,
     'critters': critters,
     'reactions': reactions,
@@ -72,6 +74,7 @@ def _detect_media_type(filename: str) -> str:
     video_capture = cv2.VideoCapture(filename)
     try:
         unsupported_error: Optional[AssertionError] = None
+        unsupported_hits = 0
 
         # Check the first 100 frames for a match.
         for _ in range(100):
@@ -89,13 +92,19 @@ def _detect_media_type(filename: str) -> str:
             # This is to handle 1080p videos from the Switch 2.
             frame = to_720p(frame)
 
+            frame_unsupported = False
             for mode, scanner in SCANNERS.items():
                 try:
                     if scanner.detect(frame):
                         return mode
                 except AssertionError as e:
+                    frame_unsupported = True
                     if unsupported_error is None:
                         unsupported_error = e
+            if frame_unsupported:
+                unsupported_hits += 1
+                if unsupported_hits >= 5 and unsupported_error is not None:
+                    raise unsupported_error
 
         if unsupported_error is not None:
             raise unsupported_error

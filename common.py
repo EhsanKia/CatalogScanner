@@ -195,6 +195,7 @@ class ScanMode(enum.Enum):
     REACTIONS = 5
     MUSIC = 6
     ACHIEVEMENTS = 7
+    WARDELL = 8
 
 
 @dataclasses.dataclass

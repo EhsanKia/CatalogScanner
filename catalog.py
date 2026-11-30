@@ -47,8 +47,11 @@ TESSERACT_CONFIG = '--psm 6 -c preserve_interword_spaces=1 -c tessedit_do_invert
 TOP_COLOR = (110, 233, 238)
 SIDE_COLOR = (180, 253, 254)
 
-# Bad background colors (BGR).
+# Wardell's HHP Poki catalog background colors (BGR).
 WARDELL_COLOR = (211, 214, 248)
+WARDELL_TOP_COLOR = (63, 49, 159)
+
+# Bad background colors (BGR).
 NOOK_MILES_COLOR = (243, 207, 200)
 NOOK_MILES_ACHIEVEMENTS_TOP_COLOR = (220, 243, 251)
 
@@ -193,11 +196,18 @@ PLAYER_ITEM_PATTERNS: Dict[str, re.Pattern] = {
 _BAIL_RE = re.compile(r'\b([Bb])ail\b')
 
 
+def detect_wardell(frame: numpy.ndarray) -> bool:
+    """Detects if a given frame is showing Wardell's HHP Poki catalog."""
+    side_color = slice_720p(frame, 150, 160, -20, None).mean(axis=(0, 1))
+    if not color_match(side_color, WARDELL_COLOR, 22):
+        return False
+    top_color = slice_720p(frame, None, 20, -20, None).mean(axis=(0, 1))
+    return color_match(top_color, WARDELL_TOP_COLOR, 45)
+
+
 def detect(frame: numpy.ndarray) -> bool:
     """Detects if a given frame is showing Nook Shopping catalog."""
     side_color = slice_720p(frame, 150, 160, -20, None).mean(axis=(0, 1))
-    if color_match(side_color, WARDELL_COLOR, 20):
-        raise AssertionError('Wardell catalog is not supported.')
     if color_match(side_color, NOOK_MILES_COLOR, 20):
         top_color = slice_720p(frame, None, 20, -20, None).mean(axis=(0, 1))
         if color_match(top_color, NOOK_MILES_ACHIEVEMENTS_TOP_COLOR, 20):
@@ -224,7 +234,26 @@ def scan(video_file: str, locale: str = 'en-us', for_sale: bool = False) -> Scan
     )
 
 
-def parse_video(filename: str, for_sale: bool = False) -> List[numpy.ndarray]:
+def scan_wardell(video_file: str, locale: str = 'auto') -> ScanResult:
+    """Scans a video of scrolling through Wardell's catalog and returns all items found."""
+    item_rows = parse_video(video_file, for_sale=False, detect_fn=detect_wardell)
+    locale = _detect_locale(item_rows, locale)
+    item_names = run_ocr(item_rows, lang=LOCALE_MAP[locale], locale=locale)
+    results, unmatched = match_items(item_names, locale)
+
+    return ScanResult(
+        mode=ScanMode.WARDELL,
+        items=results,
+        locale=locale,
+        unmatched=unmatched,
+    )
+
+
+def parse_video(
+    filename: str,
+    for_sale: bool = False,
+    detect_fn: Any = detect,
+) -> List[numpy.ndarray]:
     """Parses a whole video and returns deduplicated row images for all items found."""
     cap = cv2.VideoCapture(filename)
     fps = cap.get(cv2.CAP_PROP_FPS)
@@ -243,7 +272,9 @@ def parse_video(filename: str, for_sale: bool = False) -> List[numpy.ndarray]:
     tracks: List[_RowTrack] = []
     # step_state = [frame_step, force_every_frame (0 or 1)]
     step_state = [frame_step, 0]
-    with contextlib.closing(_read_frames(cap, log_label=filename, step_state=step_state)) as frames:
+    with contextlib.closing(
+        _read_frames(cap, log_label=filename, step_state=step_state, detect_fn=detect_fn)
+    ) as frames:
         for frame in frames:
             new_rows = list(_parse_frame(frame, for_sale))
             if not new_rows:
@@ -827,6 +858,7 @@ def _read_frames(
     source: Union[str, cv2.VideoCapture],
     log_label: Optional[str] = None,
     step_state: Optional[List[int]] = None,
+    detect_fn: Any = detect,
 ) -> Iterator[numpy.ndarray]:
     """Parses frames of the given video and returns the catalog list region in grayscale."""
     cap = cv2.VideoCapture(source) if isinstance(source, str) else source
@@ -858,7 +890,7 @@ def _read_frames(
                 break
 
             try:
-                is_valid = detect(frame)
+                is_valid = detect_fn(frame)
             except AssertionError:
                 if not seen_valid:
                     raise

@@ -240,8 +240,6 @@ def improve_error_message(message: str, source: str = 'discord') -> str:
     if 'blocking a reaction' in message:
         message += ' Make sure to move the cursor to an empty slot or the top right corner, '
         message += 'otherwise your results may not be accurate.'
-    if 'Workbench scanning' in message:
-        message += ' Please use the DIY Recipes phone app instead (beige background).'
     if 'catalog is not supported' in message:
         message += ' Please use the Catalog phone app instead (yellow background).'
     if 'Incomplete critter scan' in message:

@@ -99,7 +99,7 @@ const importWebscan = (file) => import(pathToFileURL(path.join(webscanDir, file)
 
 const { FRAME_W, FRAME_H, detectFrameMode } = await importWebscan('common.js');
 const { scanAchievements } = await importWebscan('achievements.js');
-const { scanCatalog } = await importWebscan('catalog.js');
+const { scanCatalog, scanWardell } = await importWebscan('catalog.js');
 const { scanCritters } = await importWebscan('critters.js');
 const { scanMusic } = await importWebscan('music.js');
 const { scanReactions } = await importWebscan('reactions.js');
@@ -109,6 +109,7 @@ const { scanStorage } = await importWebscan('storage.js');
 const SCANNERS = {
   achievements: scanAchievements,
   catalog: scanCatalog,
+  wardell: scanWardell,
   recipes: scanRecipes,
   critters: scanCritters,
   reactions: scanReactions,

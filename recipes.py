@@ -16,6 +16,7 @@ WOOD_COLOR = (115, 175, 228)
 KITCHEN_COLOR = (160, 163, 243)
 
 MAX_MATCH_DISTANCE = 35.0
+MAX_WORKBENCH_MATCH_DISTANCE = 38.0
 COARSE_TOP_K = 16
 
 # Items that look very alike and can be mixed up.
@@ -38,20 +39,29 @@ class RecipeCard:
         return f'RecipeCard({self.name!r}, {self.color_id!r})'
 
 
+def detect_workbench(frame: numpy.ndarray) -> bool:
+    """Detects if a given frame is showing the DIY Workbench crafting screen."""
+    top_right = slice_720p(frame, None, 20, 1200, 1240).mean(axis=(0, 1))
+    if not color_match(top_right, WOOD_COLOR, 18):
+        return False
+    left_margin = slice_720p(frame, 200, 400, 0, 40).mean(axis=(0, 1))
+    return color_match(left_margin, WOOD_COLOR, 18)
+
+
 def detect(frame: numpy.ndarray) -> bool:
-    """Detects if a given frame is showing DIY recipes."""
+    """Detects if a given frame is showing DIY recipes (NookPhone app or DIY Workbench)."""
     color = slice_720p(frame, None, 20, 1200, 1240).mean(axis=(0, 1))
-    if color_match(color, WOOD_COLOR, 15):
-        raise AssertionError('Workbench scanning is not supported.')
     if color_match(color, KITCHEN_COLOR, 15):
         raise AssertionError('Kitchen scanning is not supported.')
-    return color_match(color, BG_COLOR, 15)
+    if color_match(color, BG_COLOR, 15):
+        return True
+    return detect_workbench(frame)
 
 
 def scan(video_file: str, locale: str = 'en-us') -> ScanResult:
     """Scans a video of scrolling through recipes list and returns all recipes found."""
-    recipe_cards = parse_video(video_file)
-    recipe_names, unmatched = match_recipes(recipe_cards)
+    recipe_cards, is_workbench = _parse_video_with_kind(video_file)
+    recipe_names, unmatched = match_recipes(recipe_cards, is_workbench=is_workbench)
     results = translate_names(recipe_names, locale)
 
     return ScanResult(
@@ -64,35 +74,67 @@ def scan(video_file: str, locale: str = 'en-us') -> ScanResult:
 
 def parse_video(filename: str) -> List[numpy.ndarray]:
     """Parses a whole video and returns images for all recipe cards found."""
+    return _parse_video_with_kind(filename)[0]
+
+
+def _parse_video_with_kind(filename: str) -> Tuple[List[numpy.ndarray], bool]:
+    """Parses a whole video and returns (cards, is_workbench)."""
     all_cards: List[numpy.ndarray] = []
-    for frame in _read_frames(filename):
-        for new_cards in _parse_frame(frame):
+    seen_workbench = False
+    for frame, is_wb in _read_frames_with_kind(filename):
+        rows = _parse_workbench_frame(frame) if is_wb else _parse_frame(frame)
+        if is_wb:
+            seen_workbench = True
+        for new_cards in rows:
             if _is_duplicate_cards(all_cards, new_cards):
                 continue  # Skip non-moving frames
             all_cards.extend(new_cards)
-    return all_cards
+    return all_cards, seen_workbench
 
 
-def match_recipes(recipe_cards: List[numpy.ndarray]) -> Tuple[List[str], List[str]]:
+def _is_wood_card(card: numpy.ndarray) -> bool:
+    """Returns True if the center of a 112x112 card crop is empty workbench wood background."""
+    center = card[28:84, 28:84]
+    b = center[:, :, 0].astype(numpy.int16)
+    g = center[:, :, 1].astype(numpy.int16)
+    r = center[:, :, 2].astype(numpy.int16)
+    is_wood = (b >= 70) & (b <= 165) & (g >= 130) & (g <= 215) & (r >= 185) & ((r - b) > 70)
+    return float(is_wood.mean()) > 0.70
+
+
+def match_recipes(
+    recipe_cards: List[numpy.ndarray],
+    is_workbench: bool = False,
+) -> Tuple[List[str], List[str]]:
     """Matches icons against database of recipe images, finding best matches."""
     matched_recipes = set()
     unmatched: List[str] = []
-    valid_cards = [
-        card for card in recipe_cards
-        if numpy.linalg.norm(card[28:84, 28:84].mean(axis=(0, 1)) - BG_COLOR) >= 5
-    ]
+    if is_workbench:
+        valid_cards = [card for card in recipe_cards if not _is_wood_card(card)]
+    else:
+        valid_cards = [
+            card for card in recipe_cards
+            if numpy.linalg.norm(card[28:84, 28:84].mean(axis=(0, 1)) - BG_COLOR) >= 5
+        ]
     if not valid_cards:
         return [], unmatched
 
-    card_vecs = numpy.stack([
-        cv2.resize(card, (16, 16), interpolation=cv2.INTER_AREA).reshape(-1)
-        for card in valid_cards
-    ]).astype(numpy.float32)
+    if is_workbench:
+        card_vecs = numpy.stack([
+            cv2.resize(card[:90, :], (16, 14), interpolation=cv2.INTER_AREA).reshape(-1)
+            for card in valid_cards
+        ]).astype(numpy.float32)
+    else:
+        card_vecs = numpy.stack([
+            cv2.resize(card, (16, 16), interpolation=cv2.INTER_AREA).reshape(-1)
+            for card in valid_cards
+        ]).astype(numpy.float32)
 
+    max_dist = MAX_WORKBENCH_MATCH_DISTANCE if is_workbench else MAX_MATCH_DISTANCE
     for card, card_vec in zip(valid_cards, card_vecs):
-        candidates = _get_candidate_recipes(card, card_vec)
-        best_match, best_dist = _find_best_match(card, candidates)
-        if best_dist >= MAX_MATCH_DISTANCE:
+        candidates = _get_candidate_recipes(card, card_vec, is_workbench=is_workbench)
+        best_match, best_dist = _find_best_match(card, candidates, is_workbench=is_workbench)
+        if best_dist >= max_dist:
             logging.warning(
                 'Rejected recipe card with L1 distance %.1f (closest: %s)',
                 best_dist, best_match.name,
@@ -123,6 +165,15 @@ def translate_names(recipe_names: List[str], locale: str) -> List[str]:
 
 def _read_frames(filename: str, step: Optional[int] = None) -> Iterable[numpy.ndarray]:
     """Parses frames of the given video and returns the relevant region."""
+    for frame, _ in _read_frames_with_kind(filename, step=step):
+        yield frame
+
+
+def _read_frames_with_kind(
+    filename: str,
+    step: Optional[int] = None,
+) -> Iterable[Tuple[numpy.ndarray, bool]]:
+    """Parses frames of the given video and yields (roi_or_frame720, is_workbench)."""
     cap = cv2.VideoCapture(filename)
     if step is None:
         fps = cap.get(cv2.CAP_PROP_FPS)
@@ -160,16 +211,64 @@ def _read_frames(filename: str, step: Optional[int] = None) -> Iterable[numpy.nd
                 pending_gap = 0
             seen_valid = True
             can_skip = True
-            roi = crop_720p_roi(frame, 110, 720, 45, 730)
-            bg = slice_720p(frame, None, 20, 1200, 1240).mean(axis=(0, 1))
-            scale = brightness_scale(bg, BG_COLOR)
-            if 0.80 <= scale < 0.96:
-                roi = cv2.convertScaleAbs(roi, alpha=1.0 / scale)
-            yield roi
+
+            is_wb = detect_workbench(frame)
+            if is_wb:
+                f720 = (
+                    frame if frame.shape[:2] == (720, 1280)
+                    else cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_AREA)
+                )
+                yield f720, True
+            else:
+                roi = crop_720p_roi(frame, 110, 720, 45, 730)
+                bg = slice_720p(frame, None, 20, 1200, 1240).mean(axis=(0, 1))
+                scale = brightness_scale(bg, BG_COLOR)
+                if 0.80 <= scale < 0.96:
+                    roi = cv2.convertScaleAbs(roi, alpha=1.0 / scale)
+                yield roi, False
     finally:
         cap.release()
         if total_gap_frames:
             logging.warning('Skipped %d non-matching mid-video frames in %s', total_gap_frames, filename)
+
+
+def _parse_workbench_frame(frame_720: numpy.ndarray) -> Iterable[List[numpy.ndarray]]:
+    """Parses a 720p DIY Workbench frame and extracts 5-card rows resized to 112x112."""
+    roi = frame_720[60:670, 120:1150]
+    b = roi[:, :, 0].astype(numpy.int16)
+    g = roi[:, :, 1].astype(numpy.int16)
+    r = roi[:, :, 2].astype(numpy.int16)
+    is_wood = (b >= 70) & (b <= 165) & (g >= 130) & (g <= 215) & (r >= 185) & ((r - b) > 70)
+    in_card = is_wood.mean(axis=1) < 0.70
+    padded = numpy.concatenate([[False], in_card, [False]])
+    diff = numpy.diff(padded.astype(numpy.int8))
+    starts = numpy.nonzero(diff == 1)[0]
+    ends = numpy.nonzero(diff == -1)[0]
+
+    centers = (209, 424, 639, 854, 1069)
+    for s, e in zip(starts, ends):
+        h = int(e - s)
+        if not (215 <= h <= 270):
+            continue
+        y_top = 60 + int(s)
+        unhov_top = y_top + (9 if h > 244 else 0)
+        row_cards: List[numpy.ndarray] = []
+        valid_row = True
+        for cx in centers:
+            hov_probe = frame_720[max(0, unhov_top - 8):max(1, unhov_top - 2), cx - 40:cx + 40]
+            pb = hov_probe[:, :, 0].astype(numpy.int16)
+            pr = hov_probe[:, :, 2].astype(numpy.int16)
+            is_hov = float(((pr - pb) > 70).mean()) < 0.5
+            sz, yo, yt = (165, 34, unhov_top - 9) if is_hov else (150, 42, unhov_top)
+            x1, y1 = cx - sz // 2, yt + yo
+            if y1 < 106 or y1 + sz > 670 or x1 < 0 or x1 + sz > 1280:
+                valid_row = False
+                break
+            row_cards.append(
+                cv2.resize(frame_720[y1:y1 + sz, x1:x1 + sz], (112, 112), interpolation=cv2.INTER_AREA)
+            )
+        if valid_row and len(row_cards) == 5:
+            yield row_cards
 
 
 def _parse_frame(frame: numpy.ndarray) -> Iterable[List[numpy.ndarray]]:
@@ -274,16 +373,39 @@ def _get_recipe_coarse_db() -> Dict[int, Tuple[List[RecipeCard], numpy.ndarray, 
     return coarse_db
 
 
-def _get_candidate_recipes(card: numpy.ndarray, card_vec: numpy.ndarray) -> List[RecipeCard]:
-    """Filters by card color and returns the top COARSE_TOP_K closest 16x16 candidates."""
-    color_ids, color_arr = _get_color_table()
-    coarse_db = _get_recipe_coarse_db()
+@functools.lru_cache()
+def _get_workbench_coarse_db() -> Dict[int, Tuple[List[RecipeCard], numpy.ndarray, numpy.ndarray]]:
+    """Precomputes 16x14 top-90-row templates per recipe color bucket (ignores Craftable ribbon)."""
+    coarse_db: Dict[int, Tuple[List[RecipeCard], numpy.ndarray, numpy.ndarray]] = {}
+    for color_id, recipe_list in _get_recipe_db().items():
+        small = numpy.stack([
+            cv2.resize(r.img[:90, :], (16, 14), interpolation=cv2.INTER_AREA).reshape(-1)
+            for r in recipe_list
+        ]).astype(numpy.float32)
+        norms = (small * small).sum(axis=1)
+        coarse_db[color_id] = (recipe_list, small, norms)
+    return coarse_db
 
-    # Cut a small piece from the corner and calculate the average color.
-    bg_color = card[104:107, 62:66, :].mean(axis=(0, 1))
+
+def _get_candidate_recipes(
+    card: numpy.ndarray,
+    card_vec: numpy.ndarray,
+    is_workbench: bool = False,
+) -> List[RecipeCard]:
+    """Filters by card color and returns the top COARSE_TOP_K closest coarse candidates."""
+    color_ids, color_arr = _get_color_table()
+    coarse_db = _get_workbench_coarse_db() if is_workbench else _get_recipe_coarse_db()
+
+    # Sample background color (top-right on Workbench to avoid the bottom Craftable ribbon).
+    if is_workbench:
+        bg_color = card[4:10, 96:106, :].mean(axis=(0, 1))
+        color_margin = 12
+    else:
+        bg_color = card[104:107, 62:66, :].mean(axis=(0, 1))
+        color_margin = 10
     cdists = numpy.linalg.norm(color_arr - bg_color, axis=1)
     min_cd = cdists.min()
-    matching_cids = [color_ids[i] for i in numpy.nonzero(cdists - min_cd <= 10)[0]]
+    matching_cids = [color_ids[i] for i in numpy.nonzero(cdists - min_cd <= color_margin)[0]]
 
     cand_scores: List[numpy.ndarray] = []
     cand_objs: List[RecipeCard] = []
@@ -302,21 +424,29 @@ def _get_candidate_recipes(card: numpy.ndarray, card_vec: numpy.ndarray) -> List
     return [cand_objs[int(i)] for i in top_indices]
 
 
-def _find_best_match(card: numpy.ndarray, candidates: List[RecipeCard]) -> Tuple[RecipeCard, float]:
+def _find_best_match(
+    card: numpy.ndarray,
+    candidates: List[RecipeCard],
+    is_workbench: bool = False,
+) -> Tuple[RecipeCard, float]:
     """Finds the closest matching recipe and its mean L1 pixel distance."""
-    sims = [float(cv2.absdiff(card, r.img).mean()) for r in candidates]
-    if len(candidates) == 1 and sims[0] < MAX_MATCH_DISTANCE:
+    max_dist = MAX_WORKBENCH_MATCH_DISTANCE if is_workbench else MAX_MATCH_DISTANCE
+    crop_h = 90 if is_workbench else card.shape[0]
+    card_cmp = card[:crop_h, :]
+    sims = [float(cv2.absdiff(card_cmp, r.img[:crop_h, :]).mean()) for r in candidates]
+    if len(candidates) == 1 and sims[0] < max_dist:
         return candidates[0], sims[0]
 
     if len(candidates) > 1:
         order = numpy.argsort(sims)
-        if sims[int(order[1])] - sims[int(order[0])] > 3 and sims[int(order[0])] < MAX_MATCH_DISTANCE:
+        if sims[int(order[1])] - sims[int(order[0])] > 3 and sims[int(order[0])] < max_dist:
             best_idx = int(order[0])
             return candidates[best_idx], sims[best_idx]
 
     # Try small vertical shifts when the match is ambiguous or above threshold.
-    shifted_cards = [numpy.roll(card, y, axis=0) for y in (-2, -1, 0, 1, 2)]
-    best_dists = [min(float(cv2.absdiff(sc, r.img).mean()) for sc in shifted_cards) for r in candidates]
+    shifts = (-4, -2, -1, 0, 1, 2, 4) if is_workbench else (-2, -1, 0, 1, 2)
+    shifted_cards = [numpy.roll(card, y, axis=0)[:crop_h, :] for y in shifts]
+    best_dists = [min(float(cv2.absdiff(sc, r.img[:crop_h, :]).mean()) for sc in shifted_cards) for r in candidates]
     best_idx = int(numpy.argmin(best_dists))
     return candidates[best_idx], best_dists[best_idx]
 
