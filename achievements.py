@@ -1,29 +1,35 @@
+"""Zero-OCR, language-independent Nook Miles Achievements scanner.
+
+Extracts cards using the fixed 241px vertical grid pitch (capturing cream, dark,
+and periwinkle/blue cards), matches each card's Stamp #1 artwork + text-free
+banner/border colors against median-stacked templates, and aligns the sequence
+against the canonical 99-card in-game grid order via exact-slot-delta DP.
+"""
+
 from common import ScanMode, ScanResult, color_match, slice_720p, to_720p
 
 import functools
+import gzip
 import json
-import logging
+import math
 import os
-import re
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import cv2
 import numpy
-from rapidfuzz import fuzz, process
-
-import catalog
-
-from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 # Periwinkle background and cream Nook Miles+ header (BGR).
 BG_COLOR = (243, 207, 200)
 TOP_COLOR = (220, 243, 251)
 
-# Fixed 3-column horizontal bounds at 720p.
+# Fixed 3-column horizontal bounds and vertical grid geometry at 720p.
 CARD_COLUMNS: Tuple[Tuple[int, int], ...] = (
     (54, 418),
     (445, 809),
     (836, 1200),
 )
+CARD_H = 221
+ROW_PITCH = 241
 
 # Normalized (rx, ry) stamp centers inside a card for each max_tier (1..6).
 STAMP_SLOTS: Dict[int, Tuple[Tuple[float, float], ...]] = {
@@ -37,8 +43,7 @@ STAMP_SLOTS: Dict[int, Tuple[Tuple[float, float], ...]] = {
 
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _ACHIEVEMENTS_PATH = os.path.join(_BASE_DIR, 'achievements', 'names.json')
-_ISLAND_MILES_RE = re.compile(r'^.+\s+Miles!?$', re.IGNORECASE)
-_ISLAND_ICONS_RE = re.compile(r'^.+\s+Icons$', re.IGNORECASE)
+_TEMPLATES_PATH = os.path.join(_BASE_DIR, 'achievements', 'templates.bin.gz')
 
 
 @functools.lru_cache(maxsize=1)
@@ -48,6 +53,34 @@ def _get_achievement_db() -> Tuple[List[str], Dict[str, int]]:
     names = [row['name'] for row in data]
     tiers = {row['name']: int(row['tiers']) for row in data}
     return names, tiers
+
+
+@functools.lru_cache(maxsize=1)
+def _get_visual_atlas() -> Dict[str, Any]:
+    names, tier_map = _get_achievement_db()
+    n = len(names)
+    tiers = [tier_map[name] for name in names]
+    with gzip.open(_TEMPLATES_PATH, 'rb') as fp:
+        raw = fp.read()
+    s_bytes = n * 32 * 32 * 3
+    b_bytes = n * 32 * 16 * 3
+    assert len(raw) == s_bytes + b_bytes, f'Unexpected templates.bin.gz size: {len(raw)}'
+
+    # Stored as RGB uint8 (shared byte-for-byte with browser achievements_db.bin.gz).
+    s_arr = numpy.frombuffer(raw[:s_bytes], dtype=numpy.uint8).reshape(n, 32 * 32 * 3).astype(numpy.float32)
+    b_arr = numpy.frombuffer(raw[s_bytes:], dtype=numpy.uint8).reshape(n, 32 * 16 * 3).astype(numpy.float32)
+    s_zm = s_arr - s_arr.mean(axis=1, keepdims=True)
+    s_unit = s_zm / numpy.maximum(1e-6, numpy.linalg.norm(s_zm, axis=1, keepdims=True))
+    by_tier = {t: numpy.array([i for i in range(n) if tiers[i] == t], dtype=numpy.int32) for t in range(1, 7)}
+    return {
+        'names': names,
+        'tiers': tiers,
+        'tier_map': tier_map,
+        's_arr': s_arr,
+        's_unit': s_unit,
+        'b_arr': b_arr,
+        'by_tier': by_tier,
+    }
 
 
 def detect(frame: numpy.ndarray) -> bool:
@@ -62,8 +95,8 @@ def detect(frame: numpy.ndarray) -> bool:
 def scan(video_file: str, locale: str = 'en-us') -> ScanResult:
     """Scans a video or screenshot of Nook Miles achievements and returns matched achievements + tier progress."""
     resolved_locale = 'en-us' if locale == 'auto' else locale
-    cards = parse_video(video_file)
-    details, unmatched = match_achievements(cards, locale=resolved_locale)
+    rows = parse_video_rows(video_file)
+    details, unmatched = match_achievement_rows(rows)
     items = [d['name'] for d in details]
 
     return ScanResult(
@@ -75,65 +108,73 @@ def scan(video_file: str, locale: str = 'en-us') -> ScanResult:
     )
 
 
-def parse_video(filename: str) -> List[numpy.ndarray]:
-    """Parses a video/image and returns deduplicated full achievement card crops."""
-    kept: List[Tuple[int, numpy.ndarray, numpy.ndarray, bool]] = []  # (col, card_bgr, thumb32x20, is_hovered)
+def _card_sharpness(gray: numpy.ndarray) -> float:
+    dh = numpy.abs(numpy.diff(gray.astype(numpy.int16), axis=1)).mean()
+    dv = numpy.abs(numpy.diff(gray.astype(numpy.int16), axis=0)).mean()
+    return float(dh + dv)
 
+
+def parse_video_rows(filename: str) -> List[Dict[str, Any]]:
+    """Parses a video/image and returns deduplicated 3-column achievement rows in scroll order."""
+    kept_rows: List[Dict[str, Any]] = []
     for frame in _read_frames(filename):
-        for col_idx, card, is_hovered in _parse_frame(frame):
-            thumb = cv2.resize(cv2.cvtColor(card, cv2.COLOR_BGR2GRAY), (32, 20), interpolation=cv2.INTER_AREA)
-            dup_idx: Optional[int] = None
-            for i in range(len(kept) - 1, max(-1, len(kept) - 18), -1):
-                k_col, _, k_thumb, _ = kept[i]
-                if k_col != col_idx:
+        for row_cards, row_hovs in _parse_frame_rows(frame):
+            row_thumbs: List[Optional[numpy.ndarray]] = [None, None, None]
+            row_sharps = [0.0, 0.0, 0.0]
+            for ci in range(3):
+                card = row_cards[ci]
+                if card is None:
                     continue
-                if float(cv2.absdiff(thumb, k_thumb).mean()) < 9.0:
-                    dup_idx = i
-                    break
-            if dup_idx is not None:
-                # Prefer unhovered card over hovered/tilted card.
-                if kept[dup_idx][3] and not is_hovered:
-                    kept[dup_idx] = (col_idx, card, thumb, is_hovered)
-            else:
-                kept.append((col_idx, card, thumb, is_hovered))
+                g = cv2.cvtColor(card, cv2.COLOR_BGR2GRAY)
+                row_thumbs[ci] = cv2.resize(g, (32, 20), interpolation=cv2.INTER_AREA)
+                row_sharps[ci] = _card_sharpness(g)
 
-    cards = [c for _, c, _, _ in kept]
+            dup_idx: Optional[int] = None
+            for ri in range(len(kept_rows) - 1, max(-1, len(kept_rows) - 6), -1):
+                diffs = [
+                    float(cv2.absdiff(row_thumbs[ci], kept_rows[ri]['thumbs'][ci]).mean())
+                    for ci in range(3)
+                    if row_thumbs[ci] is not None and kept_rows[ri]['thumbs'][ci] is not None
+                ]
+                if diffs and (sum(diffs) / len(diffs)) < 10.0:
+                    dup_idx = ri
+                    break
+
+            if dup_idx is not None:
+                kr = kept_rows[dup_idx]
+                for ci in range(3):
+                    if row_cards[ci] is None:
+                        continue
+                    if (
+                        kr['cards'][ci] is None
+                        or (kr['hovs'][ci] and not row_hovs[ci])
+                        or (kr['hovs'][ci] == row_hovs[ci] and row_sharps[ci] > kr['sharps'][ci])
+                    ):
+                        kr['cards'][ci] = row_cards[ci]
+                        kr['thumbs'][ci] = row_thumbs[ci]
+                        kr['hovs'][ci] = row_hovs[ci]
+                        kr['sharps'][ci] = row_sharps[ci]
+            else:
+                kept_rows.append({
+                    'cards': row_cards,
+                    'thumbs': row_thumbs,
+                    'hovs': row_hovs,
+                    'sharps': row_sharps,
+                })
+
+    assert kept_rows, 'No Nook Miles achievements found, invalid video?'
+    return kept_rows
+
+
+def parse_video(filename: str) -> List[numpy.ndarray]:
+    """Legacy flat card list helper (returns all non-empty cards from parse_video_rows)."""
+    cards: List[numpy.ndarray] = []
+    for row in parse_video_rows(filename):
+        for c in row['cards']:
+            if c is not None:
+                cards.append(c)
     assert cards, 'No Nook Miles achievements found, invalid video?'
     return cards
-
-
-def _prep_title_row(card: numpy.ndarray) -> Optional[numpy.ndarray]:
-    """Extracts and normalizes the achievement card title into a 35x415 grayscale strip for AcnhNanoOcrNet."""
-    h, w = card.shape[:2]
-    ty1, ty2 = int(h * 0.11), int(h * 0.29)
-    tx1, tx2 = int(w * 0.05), int(w * 0.95)
-    title_gray = cv2.cvtColor(card[ty1:ty2, tx1:tx2], cv2.COLOR_BGR2GRAY)
-    # Invert dark-background cards (e.g. Wispy Island Secrets night-sky card with light text).
-    if float(numpy.median(title_gray)) < 140.0:
-        title_gray = (255 - title_gray).astype(numpy.uint8)
-    # Lift pastel card background cleanly to 245 while keeping dark brown title ink crisp.
-    p85 = float(numpy.percentile(title_gray, 85))
-    lo = min(145.0, p85 - 25.0)
-    scale = 105.0 / max(15.0, p85 - lo)
-    t_f = title_gray.astype(numpy.float32)
-    norm = numpy.where(t_f <= lo, t_f, lo + (t_f - lo) * scale)
-    norm = numpy.clip(norm, 0, 245).astype(numpy.uint8)
-
-    cols_ink = numpy.nonzero((norm < 180).any(axis=0))[0]
-    if len(cols_ink) < 4:
-        return None
-    left = max(0, int(cols_ink[0]) - 6)
-    right = min(norm.shape[1], int(cols_ink[-1]) + 8)
-    crop = norm[:, left:right]
-
-    # Preserve aspect ratio when scaling to 35px height (matches AcnhNanoOcrNet training aspect ratio).
-    th, tw = crop.shape[:2]
-    target_h = 30
-    scaled_w = min(410, max(16, round(tw * (target_h / max(1, th)))))
-    resized = cv2.resize(crop, (scaled_w, target_h), interpolation=cv2.INTER_AREA)
-    strip = numpy.full((35, 415), 245, dtype=numpy.uint8)
-    strip[3:3 + target_h, 2:2 + scaled_w] = resized
-    return strip
 
 
 def count_filled_stamps(card: numpy.ndarray, max_tier: int) -> int:
@@ -155,7 +196,6 @@ def count_filled_stamps(card: numpy.ndarray, max_tier: int) -> int:
         patch_s = hsv[y1:y2, x1:x2, 1]
         if patch_g.size == 0:
             continue
-        # Blank circles are flat bright cream (p10 > 225, mean_sat < 22); filled stamps have dark ink or rich color.
         p10_gray = float(numpy.percentile(patch_g, 10))
         mean_sat = float(patch_s.mean())
         if p10_gray < 195.0 or mean_sat > 35.0:
@@ -163,102 +203,193 @@ def count_filled_stamps(card: numpy.ndarray, max_tier: int) -> int:
     return max(1, min(max_tier, filled))
 
 
-def _match_title(raw_text: str, ach_names: List[str], ach_set: set) -> Optional[str]:
-    clean = raw_text.strip()
-    if not clean:
-        return None
-    if clean in ach_set:
-        return clean
-    if _ISLAND_MILES_RE.match(clean):
-        return '(island name) Miles!'
-    if _ISLAND_ICONS_RE.match(clean):
-        return '(island name) Icons'
+def _score_card_all(card_bgr: numpy.ndarray, atlas: Dict[str, Any]) -> Optional[numpy.ndarray]:
+    """Scores a BGR achievement card against all 99 RGB templates (Stamp #1 NCC+L1 + banner/border L1)."""
+    card_rgb = cv2.cvtColor(card_bgr, cv2.COLOR_BGR2RGB)
+    h, w = card_rgb.shape[:2]
+    n = len(atlas['names'])
 
-    # Strip trailing 1-2 char icon artifacts (e.g. Bug-Off! bug icon / Fishing Tourney! fish icon).
-    trimmed = re.sub(r'([!?])\s+\S{1,3}$', r'\1', clean)
-    if trimmed in ach_set:
-        return trimmed
+    top = cv2.resize(
+        card_rgb[:max(4, int(h * 0.10)), int(w * 0.05):int(w * 0.95)],
+        (32, 8),
+        interpolation=cv2.INTER_AREA,
+    )
+    bot = cv2.resize(
+        card_rgb[int(h * 0.88):int(h * 0.98), int(w * 0.05):int(w * 0.95)],
+        (32, 8),
+        interpolation=cv2.INTER_AREA,
+    )
+    b_vec = numpy.vstack([top, bot]).astype(numpy.float32).ravel()
+    l1_b_all = numpy.abs(atlas['b_arr'] - b_vec).mean(axis=1)
 
-    cands = process.extract(trimmed, ach_names, scorer=fuzz.ratio, limit=2, score_cutoff=62.0)
-    if cands:
-        best_name, best_score, _ = cands[0]
-        second_score = cands[1][1] if len(cands) > 1 else 0.0
-        if best_score >= 80.0 or (best_score - second_score) >= 8.0:
-            return best_name
+    scores = numpy.full(n, -2.0, dtype=numpy.float32)
+    any_ink = False
+    half_x = max(16, int(w * 0.088))
+    half_y = max(16, int(h * 0.145))
 
-    # Fuzzy suffix fallback for "<Island Name> Miles!" and "<Island Name> Icons".
-    parts = clean.split()
-    if len(parts) >= 2:
-        last = parts[-1].lower()
-        if (
-            fuzz.ratio(last, 'miles!') >= 60.0
-            or fuzz.ratio(last, 'miles') >= 65.0
-            or (last.endswith('!') and fuzz.ratio(last, 'miles!') >= 54.0)
-        ):
-            return '(island name) Miles!'
-        if fuzz.ratio(last, 'icons') >= 60.0:
-            return '(island name) Icons'
-    return None
+    for t, idxs in atlas['by_tier'].items():
+        if len(idxs) == 0:
+            continue
+        rx, ry = STAMP_SLOTS[t][0]
+        cx, cy = int(rx * w), int(ry * h)
+        y1, y2 = max(0, cy - half_y), min(h, cy + int(half_y * 0.72))
+        x1, x2 = max(0, cx - half_x), min(w, cx + half_x)
+        if y2 <= y1 or x2 <= x1:
+            continue
+        s_vec = cv2.resize(card_rgb[y1:y2, x1:x2], (32, 32), interpolation=cv2.INTER_AREA).astype(numpy.float32).ravel()
+        s_zm = s_vec - s_vec.mean()
+        nrm = float(numpy.linalg.norm(s_zm))
+        if nrm < 80.0:
+            continue
+        any_ink = True
+        ncc = atlas['s_unit'][idxs] @ (s_zm / nrm)
+        l1_s = numpy.abs(atlas['s_arr'][idxs] - s_vec).mean(axis=1)
+        scores[idxs] = ncc - 0.012 * l1_s - 0.015 * l1_b_all[idxs]
+
+    return scores if any_ink else None
+
+
+def _align_flat_cards(
+    flat_cards: List[Tuple[int, numpy.ndarray, bool]],
+    atlas: Dict[str, Any],
+) -> Tuple[float, List[Optional[int]]]:
+    """Exact-slot-delta DP aligning observed cards monotonically to canonical 0..98 order."""
+    m = len(flat_cards)
+    n = len(atlas['names'])
+    if m == 0:
+        return 0.0, []
+
+    score_mat = [_score_card_all(c[1], atlas) for c in flat_cards]
+    slots = [c[0] for c in flat_cards]
+    hovs = [c[2] for c in flat_cards]
+
+    neg = -1e9
+    best_chain = numpy.full((m, n), neg, dtype=numpy.float64)
+    prev_k_arr = numpy.full((m, n), -1, dtype=numpy.int32)
+    prev_a_arr = numpy.full((m, n), -1, dtype=numpy.int32)
+    idx_n = numpy.arange(n, dtype=numpy.int32)
+
+    for k in range(m):
+        sc = score_mat[k]
+        if sc is None:
+            continue
+        skip_cost = -0.10 if hovs[k] else 0.22
+        sc_adj = sc.astype(numpy.float64) - skip_cost
+        best_chain[k] = numpy.maximum(best_chain[k], sc_adj)
+
+        for pk in range(max(0, k - 12), k):
+            ds = slots[k] - slots[pk]
+            if ds <= 0:
+                continue
+            prev_row = best_chain[pk]
+            # Vectorized transition: diff[a, pa] = a - pa for pa < a <= pa + ds + 13
+            diff = idx_n[:, None] - idx_n[None, :]
+            valid = (diff >= 1) & (diff < ds + 14) & (prev_row[None, :] > neg / 2)
+            if not valid.any():
+                continue
+            trans = numpy.where(
+                diff == ds,
+                0.65,
+                numpy.where(diff > ds, -0.14 * (diff - ds), -0.25 * (ds - diff)),
+            )
+            cand_mat = numpy.where(valid, prev_row[None, :] + trans, neg)
+            best_pa = numpy.argmax(cand_mat, axis=1)
+            best_val = cand_mat[idx_n, best_pa] + sc_adj
+            improved = (cand_mat[idx_n, best_pa] > neg / 2) & (best_val > best_chain[k])
+            if improved.any():
+                best_chain[k, improved] = best_val[improved]
+                prev_k_arr[k, improved] = pk
+                prev_a_arr[k, improved] = best_pa[improved]
+
+    flat_best = int(numpy.argmax(best_chain))
+    bk, ba = divmod(flat_best, n)
+    best_total = float(best_chain[bk, ba])
+    assigned: List[Optional[int]] = [None] * m
+    if best_total <= 0.0:
+        return 0.0, assigned
+
+    k, a = bk, ba
+    while k >= 0 and a >= 0:
+        assigned[k] = a
+        pk, pa = int(prev_k_arr[k, a]), int(prev_a_arr[k, a])
+        k, a = pk, pa
+    return best_total, assigned
+
+
+def match_achievement_rows(rows: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Matches 3-column achievement rows visually + by grid order and counts stamp tiers."""
+    atlas = _get_visual_atlas()
+
+    def _flatten(row_list: List[Dict[str, Any]]) -> List[Tuple[int, numpy.ndarray, bool]]:
+        out = []
+        for ri, kr in enumerate(row_list):
+            for ci in range(3):
+                c = kr['cards'][ci]
+                if c is not None:
+                    out.append((ri * 3 + ci, c, bool(kr['hovs'][ci])))
+        return out
+
+    flat_fwd = _flatten(rows)
+    best_score, assigned = _align_flat_cards(flat_fwd, atlas)
+    chosen_flat = flat_fwd
+
+    # Also support bottom-to-top scrolling videos by checking reversed row order.
+    if len(rows) >= 4:
+        flat_rev = _flatten(list(reversed(rows)))
+        rev_score, rev_assigned = _align_flat_cards(flat_rev, atlas)
+        if rev_score > best_score + 0.5:
+            best_score, assigned = rev_score, rev_assigned
+            chosen_flat = flat_rev
+
+    best_tiers: Dict[str, int] = {}
+    for (_, card, _), ach_idx in zip(chosen_flat, assigned):
+        if ach_idx is None:
+            continue
+        name = atlas['names'][ach_idx]
+        max_tier = atlas['tiers'][ach_idx]
+        tier = count_filled_stamps(card, max_tier)
+        if name not in best_tiers or tier > best_tiers[name]:
+            best_tiers[name] = tier
+
+    details = [
+        {'name': name, 'tier': tier, 'max_tier': atlas['tier_map'][name]}
+        for name, tier in sorted(best_tiers.items())
+    ]
+    if not details:
+        raise AssertionError('Failed to match achievements — no unlocked Nook Miles cards recognized.')
+    return details, []
 
 
 def match_achievements(
     cards: List[numpy.ndarray],
     locale: str = 'en-us',
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """OCRs achievement card titles and counts completed stamp tiers."""
-    ach_names, ach_tiers = _get_achievement_db()
-    ach_set = set(ach_names)
-
-    valid_cards: List[numpy.ndarray] = []
-    title_rows: List[numpy.ndarray] = []
-    for card in cards:
-        row = _prep_title_row(card)
-        if row is not None:
-            valid_cards.append(card)
-            title_rows.append(row)
-
-    if not title_rows:
-        return [], []
-
-    ocr = catalog._get_nano_ocr()
-    allowed = ocr.allowed_by_locale.get(locale, ocr.allowed_by_locale['en-us'])
-    prepped, ink_ws = ocr.prep_rows(title_rows)
-
-    raw_texts: List[str] = []
-    batch_size = 64
-    for start in range(0, len(title_rows), batch_size):
-        end = min(len(title_rows), start + batch_size)
-        max_w = int(ink_ws[start:end].max())
-        w_b = min(384, max(128, ((max_w + 15) // 16) * 16))
-        x_b = (prepped[start:end, None, :, :w_b].astype(numpy.float32) - 127.5) * (1.0 / 127.5)
-        logits = ocr.sess.run(None, {'images': x_b})[0]
-        decoded = ocr.decode_masked(logits, allowed, lang='eng')
-        raw_texts.extend(decoded)
-
+    """Backwards-compatible entry point accepting a flat list of BGR card crops."""
+    del locale
+    atlas = _get_visual_atlas()
     best_tiers: Dict[str, int] = {}
-    unmatched: List[str] = []
-    for card, raw in zip(valid_cards, raw_texts):
-        matched_name = _match_title(raw, ach_names, ach_set)
-        if not matched_name:
-            # Skip locked/unachieved cards ("???" / blank) without counting as errors.
-            if set(raw.strip()) <= {'?', '.', ' ', '-'}:
-                continue
-            logging.warning('Unmatched achievement title: %r', raw)
-            unmatched.append(raw)
+    for card in cards:
+        sc = _score_card_all(card, atlas)
+        if sc is None:
             continue
-        max_tier = ach_tiers[matched_name]
-        tier = count_filled_stamps(card, max_tier)
-        if matched_name not in best_tiers or tier > best_tiers[matched_name]:
-            best_tiers[matched_name] = tier
+        order = numpy.argsort(sc)[::-1]
+        best_i = int(order[0])
+        s1 = float(sc[best_i])
+        s2 = float(sc[int(order[1])]) if len(order) > 1 else -2.0
+        if s1 >= 0.45 or (s1 >= 0.30 and s1 - s2 >= 0.12):
+            name = atlas['names'][best_i]
+            max_tier = atlas['tiers'][best_i]
+            tier = count_filled_stamps(card, max_tier)
+            if name not in best_tiers or tier > best_tiers[name]:
+                best_tiers[name] = tier
 
     details = [
-        {'name': name, 'tier': tier, 'max_tier': ach_tiers[name]}
+        {'name': name, 'tier': tier, 'max_tier': atlas['tier_map'][name]}
         for name, tier in sorted(best_tiers.items())
     ]
-    total_seen = len(details) + len(unmatched)
-    if not details or (total_seen >= 6 and len(unmatched) > max(5, int(0.45 * total_seen))):
-        raise AssertionError('Failed to match achievements — currently only English Nook Miles achievements are supported.')
-    return details, unmatched
+    if not details:
+        raise AssertionError('Failed to match achievements — no unlocked Nook Miles cards recognized.')
+    return details, []
 
 
 def _read_frames(filename: str) -> Iterator[numpy.ndarray]:
@@ -288,22 +419,55 @@ def _read_frames(filename: str) -> Iterator[numpy.ndarray]:
         cap.release()
 
 
-def _parse_frame(frame: numpy.ndarray) -> Iterator[Tuple[int, numpy.ndarray, bool]]:
-    """Extracts full achievement cards independently per column to handle hovered card overhang."""
+def _parse_frame_rows(
+    frame: numpy.ndarray,
+) -> Iterator[Tuple[List[Optional[numpy.ndarray]], List[bool]]]:
+    """Extracts 3-column achievement rows using the fixed 241px vertical grid pitch."""
     bg_arr = numpy.array(BG_COLOR, dtype=numpy.float32)
-    for col_idx, (x1, x2) in enumerate(CARD_COLUMNS):
+    row_y1s: List[int] = []
+    for x1, x2 in CARD_COLUMNS:
         col = frame[115:700, x1:x2]
         dist = numpy.linalg.norm(col.astype(numpy.float32) - bg_arr, axis=2)
-        bg_row = (dist < 28.0).mean(axis=1) > 0.70
+        bg_row = (dist < 16.0).mean(axis=1) > 0.82
         non_bg = numpy.nonzero(~bg_row)[0] + 115
         if len(non_bg) < 50:
             continue
-        splits = numpy.nonzero(numpy.diff(non_bg) > 5)[0]
+        splits = numpy.nonzero(numpy.diff(non_bg) > 2)[0]
         prev = 0
         for s in list(splits) + [len(non_bg) - 1]:
             y1, y2 = int(non_bg[prev]), int(non_bg[s])
             prev = s + 1
-            h = y2 - y1
-            if 198 <= h <= 242:
-                is_hovered = h > 224
-                yield col_idx, frame[y1:y2, x1:x2], is_hovered
+            if 204 <= (y2 - y1) <= 228:
+                row_y1s.append(y1)
+    if not row_y1s:
+        return
+
+    angles = (numpy.array(row_y1s, dtype=numpy.float64) % ROW_PITCH) * (2.0 * math.pi / ROW_PITCH)
+    phase = math.atan2(float(numpy.sin(angles).mean()), float(numpy.cos(angles).mean()))
+    if phase < 0.0:
+        phase += 2.0 * math.pi
+    base_y = int(round(phase * ROW_PITCH / (2.0 * math.pi)))
+
+    y = base_y
+    while y < 115:
+        y += ROW_PITCH
+    while y - ROW_PITCH >= 115:
+        y -= ROW_PITCH
+
+    while y + CARD_H <= 705:
+        row_cards: List[Optional[numpy.ndarray]] = [None, None, None]
+        row_hovs = [False, False, False]
+        any_card = False
+        for col_idx, (x1, x2) in enumerate(CARD_COLUMNS):
+            card = frame[y:y + CARD_H, x1:x2]
+            c_dist = numpy.linalg.norm(card.astype(numpy.float32) - bg_arr, axis=2)
+            if (c_dist < 12.0).mean() > 0.90:
+                continue
+            any_card = True
+            top_edge = frame[max(0, y - 6):max(1, y - 2), x1 + 30:x2 - 30]
+            hov = bool((numpy.linalg.norm(top_edge.astype(numpy.float32) - bg_arr, axis=2) > 20.0).mean() > 0.35)
+            row_cards[col_idx] = card
+            row_hovs[col_idx] = hov
+        if any_card:
+            yield row_cards, row_hovs
+        y += ROW_PITCH

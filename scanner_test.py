@@ -630,6 +630,14 @@ class ScannerTest(absltest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'Nook Miles catalog is not supported'):
             catalog.detect(nm_atm)
 
+    def test_achievements_non_english(self):
+        results = scanner.scan_media('examples/extra/achievements_non_eng_sample.mp4')
+        self.assertEqual(results.mode, ScanMode.ACHIEVEMENTS)
+        self.assertEqual(results.unmatched, [])
+        self.assertGreaterEqual(len(results.items), 35)
+        self.assertIsNotNone(results.details)
+        self.assertEqual(len(results.details), len(results.items))
+
     def test_achievements_rejects_noise(self):
         import achievements
         rng = numpy.random.default_rng(7)

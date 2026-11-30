@@ -218,6 +218,9 @@ class WebscanParityTest(unittest.TestCase):
     def test_parity_achievements(self):
         self._assert_parity('examples/extra/achievements_sample.mp4', 'achievements', check_details=True)
 
+    def test_parity_achievements_non_english(self):
+        self._assert_parity('examples/extra/achievements_non_eng_sample.mp4', 'achievements', check_details=True)
+
     def test_parity_rejects_blank_frame(self):
         blank = np.zeros((720, 1280, 4), dtype=np.uint8)
         with tempfile.NamedTemporaryFile(suffix='.rgba', delete=False) as tf:
