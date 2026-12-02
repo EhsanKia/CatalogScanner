@@ -16,6 +16,8 @@ from typing import Dict, Iterator, List, Tuple
 BG_COLOR = numpy.array([207, 238, 240])
 # Blurred slow-scroll icons (e.g. dace in critters_slow.mp4) can reach ~36 L1; noise/blank boxes are >75.
 MAX_MATCH_DISTANCE = 42.0
+# Pictures Mode scans every frame, so tighten threshold to reject motion-blurred transit frames.
+PICTURES_MAX_MATCH_DISTANCE = 27.5
 COARSE_TOP_K = 12
 
 
@@ -47,6 +49,7 @@ class CritterImage:
 class CritterIcon(numpy.ndarray):
     """Dummy ndarray subclass to hold critter type info."""
     critter_type: CritterType
+    is_pictures: bool
 
 
 def detect(frame: numpy.ndarray) -> bool:
@@ -72,17 +75,24 @@ def scan(video_file: str, locale: str = 'en-us') -> ScanResult:
 def parse_video(filename: str) -> List[CritterIcon]:
     """Parses a whole video and returns icons for all critters found."""
     all_icons: List[CritterIcon] = []
-    section_count: Dict[CritterType, int] = collections.defaultdict(int)
-    for critter_type, frame in _read_frames(filename):
-        section_count[critter_type] += 1
-        for new_icon in _parse_frame(frame):
+    list_section_count: Dict[CritterType, int] = collections.defaultdict(int)
+    pic_sections: set[CritterType] = set()
+    for critter_type, frame, is_pictures in _read_frames(filename):
+        if is_pictures:
+            pic_sections.add(critter_type)
+            parsed = _parse_pictures_frame(frame)
+        else:
+            list_section_count[critter_type] += 1
+            parsed = _parse_frame(frame)
+        for new_icon in parsed:
             critter_icon = new_icon.view(CritterIcon)
             critter_icon.critter_type = critter_type
+            critter_icon.is_pictures = is_pictures
             all_icons.append(critter_icon)
 
-    assert section_count[CritterType.INSECTS] != 1, \
+    assert list_section_count[CritterType.INSECTS] != 1 or CritterType.INSECTS in pic_sections, \
         'Incomplete critter scan for INSECTS section.'
-    assert section_count[CritterType.FISH] != 1, \
+    assert list_section_count[CritterType.FISH] != 1 or CritterType.FISH in pic_sections, \
         'Incomplete critter scan for FISH section.'
 
     return _remove_blanks(all_icons)
@@ -110,8 +120,13 @@ def match_critters(critter_icons: List[CritterIcon]) -> Tuple[List[str], List[st
         else:
             candidates = clist
 
-        best_match, best_dist = _find_best_match(icon, candidates)
-        if best_dist >= MAX_MATCH_DISTANCE:
+        is_pic = getattr(icon, 'is_pictures', False)
+        max_dist = PICTURES_MAX_MATCH_DISTANCE if is_pic else MAX_MATCH_DISTANCE
+        best_match, best_dist, margin = _find_best_match_with_margin(icon, candidates, max_dist=max_dist)
+        if is_pic:
+            if best_dist >= PICTURES_MAX_MATCH_DISTANCE or margin < 1.0:
+                continue  # Ignore motion-blurred or ambiguous transit frames in Pictures Mode
+        elif best_dist >= MAX_MATCH_DISTANCE:
             logging.warning(
                 'Rejected critter icon with L1 distance %.1f (closest: %s)',
                 best_dist, best_match.critter_name,
@@ -133,16 +148,31 @@ def translate_names(critter_names: List[str], locale: str) -> List[str]:
     return [translations[name][locale] for name in critter_names]
 
 
-def _read_frames(filename: str) -> Iterator[Tuple[CritterType, numpy.ndarray]]:
-    """Parses frames of the given video and returns the relevant region."""
+def _record_good_frame(
+    good_frames: Dict[Tuple[CritterType, int], numpy.ndarray],
+    section: CritterType,
+    frame: numpy.ndarray,
+) -> None:
+    """Records a List Mode frame if its left or right outer margin is unobstructed cream."""
+    # Inset 10px from outer edges to ignore 1-3px dark padding on 480p (854x480) mobile clips.
+    if slice_720p(frame, 570, 600, 10, 70)[:, :, 2].min() > 230:
+        good_frames[section, 0] = frame
+    elif section != CritterType.SEA_CREATURES and slice_720p(frame, 570, 600, -70, -10)[:, :, 2].min() > 230:
+        good_frames[section, 1] = frame
+
+
+def _read_frames(filename: str) -> Iterator[Tuple[CritterType, numpy.ndarray, bool]]:
+    """Parses frames of the given video and yields (critter_type, roi_or_frame720, is_pictures)."""
     frame_skip = 0
     last_section = None
     last_frame = None
     good_frames: Dict[Tuple[CritterType, int], numpy.ndarray] = {}
+    frame_idx = -1
 
     cap = cv2.VideoCapture(filename)
     fps = cap.get(cv2.CAP_PROP_FPS)
     section_skip = max(15, round(15 * fps / 30.0)) if fps > 0 else 15
+    is_img = is_image_file(filename)
     try:
         while True:
             if frame_skip > 0:
@@ -158,42 +188,67 @@ def _read_frames(filename: str) -> Iterator[Tuple[CritterType, numpy.ndarray]]:
             if not detect(frame):
                 continue  # Skip frames that are not showing critterpedia.
 
-            # Detect a dark line that shows up only in Pictures Mode.
-            mode_detector = slice_720p(frame, 20, 24, 600, 800).mean(axis=(0, 1))
-            if numpy.linalg.norm(mode_detector - (199, 234, 237)) > 50:
-                raise AssertionError('Critterpedia is in Pictures Mode.')
-
-            tab_gray = cv2.cvtColor(crop_720p_roi(frame, 70, 75, 65, 260), cv2.COLOR_BGR2GRAY)
-            critter_section = _detect_critter_section(tab_gray)
-
-            if is_image_file(filename):  # Handle screenshots
-                yield critter_section, crop_720p_roi(frame, 149, 623, None, None)
+            try:
+                tab_gray = cv2.cvtColor(crop_720p_roi(frame, 70, 75, 65, 260), cv2.COLOR_BGR2GRAY)
+                critter_section = _detect_critter_section(tab_gray)
+            except AssertionError:
+                if is_img:
+                    raise
                 continue
 
-            if last_frame is None:
-                last_frame = frame
+            # Detect dark border line present in Pictures Mode (or details popup).
+            mode_detector = slice_720p(frame, 20, 24, 600, 800).mean(axis=(0, 1))
+            if numpy.linalg.norm(mode_detector - (199, 234, 237)) > 50:
+                f720 = (
+                    frame if frame.shape[:2] == (720, 1280)
+                    else cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_AREA)
+                )
+                yield critter_section, f720, True
+                continue
+
+            if is_img:  # Handle List Mode screenshots
+                yield critter_section, crop_720p_roi(frame, 149, 623, None, None), False
                 continue
 
             if critter_section != last_section:
                 if last_section is not None:
                     frame_skip = section_skip
                 last_section = critter_section
+                last_frame = None
                 continue
 
-            # Grab the last frame for each side and section combination.
-            # Inset 10px from outer edges to ignore 1-3px dark padding on 480p (854x480) mobile clips.
-            if slice_720p(last_frame, 570, 600, 10, 70)[:, :, 2].min() > 230:
-                good_frames[critter_section, 0] = last_frame
-            elif slice_720p(last_frame, 570, 600, -70, -10)[:, :, 2].min() > 230:
-                good_frames[critter_section, 1] = last_frame
-
+            if last_frame is not None:
+                _record_good_frame(good_frames, critter_section, last_frame)
             last_frame = frame
     finally:
         cap.release()
 
+    # Flush final List Mode frame at EOF so right-edge frames right before recording ends aren't lost.
+    if not is_img and last_frame is not None and last_section is not None:
+        _record_good_frame(good_frames, last_section, last_frame)
+
     for (critter_type, _), frame in good_frames.items():
         # Crop the region containing critter icons.
-        yield critter_type, crop_720p_roi(frame, 149, 623, None, None)
+        yield critter_type, crop_720p_roi(frame, 149, 623, None, None), False
+
+
+def _parse_pictures_frame(frame_720: numpy.ndarray) -> Iterator[numpy.ndarray]:
+    """Extracts 80x80 critter icons from the bottom filmstrip of a Pictures Mode 720p frame."""
+    gray = cv2.cvtColor(frame_720[592:666, :], cv2.COLOR_BGR2GRAY)
+    v_band = numpy.vstack([gray[5:11, :], gray[64:70, :]])
+    x_lines = numpy.nonzero(v_band.mean(axis=0) < 218)[0]
+    if len(x_lines) < 2:
+        return
+    splits = numpy.where(numpy.diff(x_lines) > 3)[0] + 1
+    xs = [int(round(float(g.mean()))) for g in numpy.split(x_lines, splits)]
+    cells = [(x1, x2) for x1, x2 in zip(xs, xs[1:]) if 72 <= (x2 - x1) <= 86]
+    if len(cells) < 4:
+        return  # Ignore non-filmstrip popups (e.g. A-button critter details)
+    for x1, x2 in cells:
+        cell = frame_720[595:663, x1 + 5:x2 - 5]
+        if cell.shape[0] < 10 or cell.shape[1] < 10:
+            continue
+        yield cv2.resize(cell, (80, 80), interpolation=cv2.INTER_LINEAR)
 
 
 def _detect_critter_section(tab_gray: numpy.ndarray) -> CritterType:
@@ -278,23 +333,40 @@ def _get_critter_coarse_db() -> Dict[CritterType, Tuple[List[CritterImage], nump
     return coarse_db
 
 
-def _find_best_match(icon: numpy.ndarray, candidates: List[CritterImage]) -> Tuple[CritterImage, float]:
+def _find_best_match(
+    icon: numpy.ndarray,
+    candidates: List[CritterImage],
+    max_dist: float = MAX_MATCH_DISTANCE,
+) -> Tuple[CritterImage, float]:
     """Finds the closest matching critter and its mean L1 pixel distance."""
+    best, dist, _ = _find_best_match_with_margin(icon, candidates, max_dist=max_dist)
+    return best, dist
+
+
+def _find_best_match_with_margin(
+    icon: numpy.ndarray,
+    candidates: List[CritterImage],
+    max_dist: float = MAX_MATCH_DISTANCE,
+) -> Tuple[CritterImage, float, float]:
+    """Finds the closest matching critter, its mean L1 distance, and margin over 2nd best."""
     sims = [float(cv2.absdiff(icon, c.img).mean()) for c in candidates]
-    if len(candidates) == 1 and sims[0] < MAX_MATCH_DISTANCE:
-        return candidates[0], sims[0]
+    if len(candidates) == 1 and sims[0] < max_dist:
+        return candidates[0], sims[0], 999.0
 
     if len(candidates) > 1:
         order = numpy.argsort(sims)
-        if sims[int(order[1])] - sims[int(order[0])] > 3 and sims[int(order[0])] < MAX_MATCH_DISTANCE:
+        margin = sims[int(order[1])] - sims[int(order[0])]
+        if margin > 3 and sims[int(order[0])] < max_dist:
             best_idx = int(order[0])
-            return candidates[best_idx], sims[best_idx]
+            return candidates[best_idx], sims[best_idx], margin
 
     # Try small horizontal shifts when the match is ambiguous or above threshold.
     shifted_icons = [numpy.roll(icon, x, axis=1) for x in (-2, -1, 0, 1, 2)]
     best_dists = [min(float(cv2.absdiff(si, c.img).mean()) for si in shifted_icons) for c in candidates]
-    best_idx = int(numpy.argmin(best_dists))
-    return candidates[best_idx], best_dists[best_idx]
+    order = numpy.argsort(best_dists)
+    best_idx = int(order[0])
+    margin = (best_dists[int(order[1])] - best_dists[best_idx]) if len(candidates) > 1 else 999.0
+    return candidates[best_idx], best_dists[best_idx], margin
 
 
 if __name__ == "__main__":

@@ -212,6 +212,9 @@ class WebscanParityTest(unittest.TestCase):
     def test_parity_critters(self):
         self._assert_parity('examples/critters.mp4', 'critters')
 
+    def test_parity_critters_pictures_mode(self):
+        self._assert_parity('examples/extra/critters_picture_mode.mp4', 'critters')
+
     def test_parity_reactions(self):
         self._assert_parity('examples/reactions.jpg', 'reactions')
 
