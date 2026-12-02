@@ -681,6 +681,26 @@ class ScannerTest(absltest.TestCase):
         self.assertTrue(storage._is_duplicate_row(all_rows, new_row))
         self.assertEqual(int(all_rows[0][50, 50, 0]), 175)
 
+    def test_reactions_detect_ignores_tall_slot6_icon(self):
+        frame = numpy.zeros((720, 1280, 3), dtype=numpy.uint8)
+        frame[46:401, 218:1061] = reactions.BG_COLOR
+        # Simulate a tall reaction icon in slot #6 (640, 108) covering y=76..140.
+        frame[76:140, 608:672] = (217, 237, 250)
+        self.assertTrue(reactions.detect(frame))
+
+    def test_detect_media_type_finds_late_intro_video(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vid_path = os.path.join(tmpdir, 'late_intro.avi')
+            writer = cv2.VideoWriter(vid_path, cv2.VideoWriter_fourcc(*'MJPG'), 30.0, (1280, 720))
+            black = numpy.zeros((720, 1280, 3), dtype=numpy.uint8)
+            valid = numpy.full((720, 1280, 3), storage.BG_COLOR, dtype=numpy.uint8)
+            for _ in range(115):
+                writer.write(black)
+            for _ in range(35):
+                writer.write(valid)
+            writer.release()
+            self.assertEqual(scanner._detect_media_type(vid_path), 'storage')
+
 
 class ScannerExtraTest(parameterized.TestCase):
 

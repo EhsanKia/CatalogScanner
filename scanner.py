@@ -77,10 +77,12 @@ def _detect_media_type(filename: str) -> str:
         unsupported_hits = 0
 
         # Check the first 100 frames for a match.
+        frames_read = 0
         for _ in range(100):
             success, frame = video_capture.read()
             if not success or frame is None:
                 break
+            frames_read += 1
 
             frame = crop_black_bars(frame)
 
@@ -105,6 +107,29 @@ def _detect_media_type(filename: str) -> str:
                 unsupported_hits += 1
                 if unsupported_hits >= 5 and unsupported_error is not None:
                     raise unsupported_error
+
+        # Fallback probe across the rest of the video for clips with >3.3s walking/menu intros.
+        total_frames = int(video_capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        if total_frames > frames_read:
+            for frac in (0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.92):
+                idx = int(total_frames * frac)
+                if idx < frames_read:
+                    continue
+                video_capture.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                success, frame = video_capture.read()
+                if not success or frame is None:
+                    continue
+                frame = crop_black_bars(frame)
+                if frame.shape[0] < MIN_FRAME_HEIGHT:
+                    continue
+                frame = to_720p(frame)
+                for mode, scanner in SCANNERS.items():
+                    try:
+                        if scanner.detect(frame):
+                            return mode
+                    except AssertionError as e:
+                        if unsupported_error is None:
+                            unsupported_error = e
 
         if unsupported_error is not None:
             raise unsupported_error

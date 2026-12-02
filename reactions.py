@@ -50,7 +50,8 @@ def detect(frame: numpy.ndarray) -> bool:
     left_color = slice_720p(frame, 370, 380, 290, 300).mean(axis=(0, 1))
     if not color_match(left_color, BG_COLOR, 14):
         return False
-    top_color = slice_720p(frame, 78, 88, 635, 645).mean(axis=(0, 1))
+    # Sample pure bubble margin above slot #6 (640, 108) so tall icons never occlude detection.
+    top_color = slice_720p(frame, 55, 65, 635, 645).mean(axis=(0, 1))
     return color_match(top_color, BG_COLOR, 14)
 
 
