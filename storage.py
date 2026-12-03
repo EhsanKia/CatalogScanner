@@ -97,11 +97,35 @@ class _StorageEmbedEngine:
         best_indices = sims.argmax(axis=-1)
         best_sims = sims[numpy.arange(len(item_images)), best_indices]
 
+        # Retry unmatched tiles that carry a top-right customization badge (pink pencil / orange pattern)
+        # by masking the badge with the cream background color.
+        retry_indices = [
+            i for i, tile in enumerate(item_images)
+            if float(best_sims[i]) < MIN_MATCH_SIM and _has_custom_badge(tile)
+        ]
+        if retry_indices:
+            cream_u8 = CREAM_BG_COLOR.astype(numpy.uint8)
+            masked_tiles = []
+            for i in retry_indices:
+                masked = item_images[i].copy()
+                masked[0:36, 64:100] = cream_u8
+                masked_tiles.append(masked)
+            retry_embs = self.embed_tiles(masked_tiles)
+            retry_sims = retry_embs @ self.db_embs.T
+            retry_best_idx = retry_sims.argmax(axis=-1)
+            retry_best_sim = retry_sims[numpy.arange(len(masked_tiles)), retry_best_idx]
+            for k, orig_i in enumerate(retry_indices):
+                if float(retry_best_sim[k]) > float(best_sims[orig_i]):
+                    best_sims[orig_i] = retry_best_sim[k]
+                    best_indices[orig_i] = retry_best_idx[k]
+
         counts: collections.Counter[Tuple[int, str, str]] = collections.Counter()
         unmatched: List[str] = []
-        for idx, sim in zip(best_indices.tolist(), best_sims.tolist()):
+        for tile, idx, sim in zip(item_images, best_indices.tolist(), best_sims.tolist()):
             name_id, variant, pattern = self.rows[idx]
             if sim < MIN_MATCH_SIM:
+                if _has_top_tooltip(tile):
+                    continue
                 closest = self.translate_name_id(name_id, resolved_locale)
                 logging.warning('Rejected storage tile with cosine similarity %.3f (closest: %s)', sim, closest)
                 unmatched.append(f'{closest}?s={sim:.2f}')
@@ -128,7 +152,7 @@ def _get_storage_engine() -> _StorageEmbedEngine:
 def detect(frame: numpy.ndarray) -> bool:
     """Detects if a given frame is showing the storage items."""
     color = slice_720p(frame, 0, 20, 1100, 1150).mean(axis=(0, 1))
-    return color_match(color, BG_COLOR, 22)
+    return color_match(color, BG_COLOR, 26)
 
 
 def scan(video_file: str, locale: str = 'en-us') -> ScanResult:
@@ -226,7 +250,12 @@ def _parse_frame(frame: numpy.ndarray) -> Iterator[List[numpy.ndarray]]:
     if not cols:
         return
 
-    thresh = cv2.threshold(cv2.hconcat(cols), 236, 255, 0)[1]
+    hcat = cv2.hconcat(cols)
+    # Threshold relative to the frame's cream median (241 -> 236 on native clips)
+    # so brighter/darker re-encoded videos still locate horizontal row separators.
+    col_median = int(round(float(numpy.median(hcat))))
+    sep_thresh = min(246, max(210, col_median - 5))
+    thresh = cv2.threshold(hcat, sep_thresh, 255, 0)[1]
     separators = list(numpy.nonzero(thresh.mean(axis=1) < 240)[0])
     # Require at least 3 separator pixels so a single noisy top-border row
     # during fast scrolling cannot produce a misaligned grid phase.
@@ -248,6 +277,26 @@ def _parse_frame(frame: numpy.ndarray) -> Iterator[List[numpy.ndarray]]:
         yield [frame[y + 13:y + 113, x + 16:x + 116] for x in x_positions]
 
 
+def _has_custom_badge(tile: numpy.ndarray) -> bool:
+    """Returns True if the tile's top-right corner contains a pink pencil or orange custom-design badge."""
+    tr = tile[0:36, 64:100]
+    pink_px = int(numpy.sum((tr[:, :, 2] > 200) & (tr[:, :, 1] < 165) & (tr[:, :, 0] > 120) & (tr[:, :, 0] < 210)))
+    if pink_px > 40:
+        return True
+    orange_px = int(numpy.sum((tr[:, :, 2] > 180) & (tr[:, :, 1] > 100) & (tr[:, :, 1] < 195) & (tr[:, :, 0] < 110)))
+    return orange_px > 40
+
+
+def _has_top_tooltip(tile: numpy.ndarray) -> bool:
+    """Returns True if the tile's top half is occluded by the teal item-name tooltip pill."""
+    top = tile[0:60, :]
+    r = top[:, :, 2].astype(numpy.int16)
+    g = top[:, :, 1].astype(numpy.int16)
+    b = top[:, :, 0].astype(numpy.int16)
+    teal_px = int(numpy.sum((r < 110) & (g > 170) & (b > 125) & (b < 210) & ((g - r) > 70)))
+    return teal_px > 450
+
+
 def _row_contrast(row_concat: numpy.ndarray) -> float:
     """Returns mean absolute deviation from the cream background (higher = more opaque/sharper)."""
     return float(numpy.abs(row_concat.astype(numpy.float32) - CREAM_BG_COLOR).mean())
@@ -260,19 +309,47 @@ def _is_duplicate_row(all_rows: List[numpy.ndarray], new_row: List[numpy.ndarray
 
     new_concat = cv2.hconcat(new_row)
     new_has_cursor = bool(new_concat[-5:].min() < 50)
+    new_c: Optional[float] = None
+    new_diff: Optional[numpy.ndarray] = None
     # Checks the last 4 rows for similarities to the newly added row.
     for ind in [slice(-8, None), slice(-16, -8), slice(-24, -16), slice(-32, -24)]:
         old_slice = all_rows[ind]
         if len(old_slice) != len(new_row):
             continue
         old_concat = cv2.hconcat(old_slice)
-        if cv2.absdiff(new_concat, old_concat).mean() < 12:
+        is_match = float(cv2.absdiff(new_concat, old_concat).mean()) < 12.0
+        is_fade_match = False
+        if not is_match:
+            # Check if one row is a mid-fade alpha-blended version of the same row:
+            # (hi_row - cream) ≈ (hi_c / lo_c) * (lo_row - cream).
+            if new_c is None:
+                new_c = _row_contrast(new_concat)
+            old_c = _row_contrast(old_concat)
+            lo_c, hi_c = (old_c, new_c) if old_c < new_c else (new_c, old_c)
+            if lo_c >= 2.0 and hi_c >= lo_c * 1.4 and (hi_c - lo_c) > 4.0:
+                if new_diff is None:
+                    new_diff = new_concat.astype(numpy.float32) - CREAM_BG_COLOR
+                old_diff = old_concat.astype(numpy.float32) - CREAM_BG_COLOR
+                if old_c < new_c:
+                    resid = float(numpy.abs(new_diff - old_diff * (new_c / old_c)).mean())
+                else:
+                    resid = float(numpy.abs(old_diff - new_diff * (old_c / new_c)).mean())
+                if resid < 5.5:
+                    is_match = True
+                    is_fade_match = True
+        if is_match:
             old_has_cursor = bool(old_concat[-5:].min() < 50)
-            # Upgrade row if the old version had a cursor or was mid-fade (lower contrast).
-            if old_has_cursor and not new_has_cursor:
+            if is_fade_match:
+                if new_c is None:
+                    new_c = _row_contrast(new_concat)
+                if new_c > _row_contrast(old_concat) + 1.0:
+                    all_rows[ind] = new_row
+            elif old_has_cursor and not new_has_cursor:
                 all_rows[ind] = new_row
             elif not old_has_cursor and not new_has_cursor:
-                if _row_contrast(new_concat) > _row_contrast(old_concat) + 1.0:
+                if new_c is None:
+                    new_c = _row_contrast(new_concat)
+                if new_c > _row_contrast(old_concat) + 1.0:
                     all_rows[ind] = new_row
             return True
 
