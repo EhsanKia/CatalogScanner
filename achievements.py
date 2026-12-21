@@ -126,7 +126,9 @@ def parse_video_rows(filename: str) -> List[Dict[str, Any]]:
                 if card is None:
                     continue
                 g = cv2.cvtColor(card, cv2.COLOR_BGR2GRAY)
-                row_thumbs[ci] = cv2.resize(g, (32, 20), interpolation=cv2.INTER_AREA)
+                # Use full-color 32x20 thumbnails + tighter threshold (7.0) so consecutive rows
+                # of 1-stamp cards with different stamp colors aren't collapsed as duplicates.
+                row_thumbs[ci] = cv2.resize(card, (32, 20), interpolation=cv2.INTER_AREA)
                 row_sharps[ci] = _card_sharpness(g)
 
             dup_idx: Optional[int] = None
@@ -136,7 +138,7 @@ def parse_video_rows(filename: str) -> List[Dict[str, Any]]:
                     for ci in range(3)
                     if row_thumbs[ci] is not None and kept_rows[ri]['thumbs'][ci] is not None
                 ]
-                if diffs and (sum(diffs) / len(diffs)) < 10.0:
+                if diffs and (sum(diffs) / len(diffs)) < 7.0:
                     dup_idx = ri
                     break
 
@@ -396,7 +398,7 @@ def _read_frames(filename: str) -> Iterator[numpy.ndarray]:
     """Yields 720p-normalized frames showing Nook Miles Achievements."""
     cap = cv2.VideoCapture(filename)
     fps = cap.get(cv2.CAP_PROP_FPS)
-    frame_step = max(4, round(fps / 7.5)) if fps >= 45.0 else 4
+    frame_step = max(2, round(fps / 15.0)) if fps >= 45.0 else 2
     seen_valid = False
     try:
         while True:

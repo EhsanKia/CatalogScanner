@@ -863,6 +863,7 @@ def _read_frames(
     """Parses frames of the given video and returns the catalog list region in grayscale."""
     cap = cv2.VideoCapture(source) if isinstance(source, str) else source
     label = log_label or (source if isinstance(source, str) else '<video>')
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     seen_valid = False
     pending_gap = 0
     total_gap_frames = 0
@@ -870,9 +871,15 @@ def _read_frames(
     scroll_positions: List[int] = []
     try:
         while True:
+            is_eof_frame = False
             if step_state is not None and seen_valid and pending_gap == 0 and not step_state[1]:
                 base_step = step_state[0]
                 grab_skip = (base_step - (valid_idx % base_step)) % base_step
+                if grab_skip > 0 and total_frames > 0:
+                    cur_pos = int(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0)
+                    if cur_pos > 0 and cur_pos + grab_skip >= total_frames:
+                        grab_skip = max(0, total_frames - 1 - cur_pos)
+                        is_eof_frame = True
             else:
                 grab_skip = 0
 
@@ -930,7 +937,7 @@ def _read_frames(
 
             cur_valid_idx = valid_idx
             valid_idx += 1
-            if step_state is not None and not step_state[1] and (cur_valid_idx % step_state[0]) != 0:
+            if step_state is not None and not step_state[1] and not is_eof_frame and (cur_valid_idx % step_state[0]) != 0:
                 continue
 
             # Crop only the item name and price ROI before resizing/grayscaling.
@@ -965,12 +972,13 @@ def _parse_frame(frame: numpy.ndarray, for_sale: bool) -> Iterator[numpy.ndarray
         thin_runs.append(0.5 * (run_start + len(col0) - 1))
 
     # Normalize row lines using circular mean modulo row height (53.45px) to avoid wrap-around jumps.
+    # Extend upper bound by +6px so Row #9 at y=480 (crop y-40:y-5 = 440:475) is never clipped.
     pts = thin_runs if len(thin_runs) >= 3 else y_lines
     centroid = round(circular_phase(pts, 53.45))
-    y_positions = numpy.arange(centroid, 480, 53.45).astype(int)
+    y_positions = numpy.arange(centroid, frame.shape[0] + 6, 53.45).astype(int)
 
     for y in y_positions:
-        if y < 40:
+        if y < 40 or y - 5 > frame.shape[0]:
             continue  # Skip rows that are offscreen
 
         # Cut row slightly below and above the dashed line.

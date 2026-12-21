@@ -102,6 +102,15 @@ def _is_wood_card(card: numpy.ndarray) -> bool:
     return float(is_wood.mean()) > 0.70
 
 
+def _is_blank_card(card: numpy.ndarray) -> bool:
+    """Returns True for an empty tan/beige trailing recipe slot (immune to WebCodecs color shifts)."""
+    center = card[28:84, 28:84]
+    d_bg = float(numpy.linalg.norm(center.mean(axis=(0, 1)) - BG_COLOR))
+    if d_bg < 5.0:
+        return True
+    return d_bg < 18.0 and float(center.std(axis=(0, 1)).max()) < 5.0
+
+
 def match_recipes(
     recipe_cards: List[numpy.ndarray],
     is_workbench: bool = False,
@@ -112,10 +121,7 @@ def match_recipes(
     if is_workbench:
         valid_cards = [card for card in recipe_cards if not _is_wood_card(card)]
     else:
-        valid_cards = [
-            card for card in recipe_cards
-            if numpy.linalg.norm(card[28:84, 28:84].mean(axis=(0, 1)) - BG_COLOR) >= 5
-        ]
+        valid_cards = [card for card in recipe_cards if not _is_blank_card(card)]
     if not valid_cards:
         return [], unmatched
 
@@ -134,6 +140,13 @@ def match_recipes(
     for card, card_vec in zip(valid_cards, card_vecs):
         candidates = _get_candidate_recipes(card, card_vec, is_workbench=is_workbench)
         best_match, best_dist = _find_best_match(card, candidates, is_workbench=is_workbench)
+        # Fallback: craftable yellow hammer badge or wallpaper plinth can occlude the bottom
+        # color-bucket sample (x=62..66, y=104..107); search all recipes via top-90 rows.
+        if not is_workbench and best_dist >= max_dist:
+            fb_cands = _get_all_top90_candidates(card)
+            fb_match, fb_dist = _find_best_match(card, fb_cands, is_workbench=True)
+            if fb_dist < best_dist:
+                best_match, best_dist = fb_match, fb_dist
         if best_dist >= max_dist:
             logging.warning(
                 'Rejected recipe card with L1 distance %.1f (closest: %s)',
@@ -385,6 +398,29 @@ def _get_workbench_coarse_db() -> Dict[int, Tuple[List[RecipeCard], numpy.ndarra
         norms = (small * small).sum(axis=1)
         coarse_db[color_id] = (recipe_list, small, norms)
     return coarse_db
+
+
+@functools.lru_cache()
+def _get_all_top90_coarse_db() -> Tuple[List[RecipeCard], numpy.ndarray, numpy.ndarray]:
+    """Flattened top-90-row coarse DB across all color buckets for badge/plinth fallback."""
+    all_recipes: List[RecipeCard] = []
+    all_small: List[numpy.ndarray] = []
+    all_norms: List[numpy.ndarray] = []
+    for rlist, small, norms in _get_workbench_coarse_db().values():
+        all_recipes.extend(rlist)
+        all_small.append(small)
+        all_norms.append(norms)
+    return all_recipes, numpy.concatenate(all_small), numpy.concatenate(all_norms)
+
+
+def _get_all_top90_candidates(card: numpy.ndarray, top_k: int = 24) -> List[RecipeCard]:
+    """Returns top_k candidates across all color buckets using top-90 rows (ignores bottom badges)."""
+    all_recipes, templates, norms = _get_all_top90_coarse_db()
+    card_vec = cv2.resize(card[:90, :], (16, 14), interpolation=cv2.INTER_AREA).reshape(-1).astype(numpy.float32)
+    d2 = norms - 2.0 * (templates @ card_vec)
+    k = min(top_k, len(all_recipes))
+    top_indices = numpy.argpartition(d2, k - 1)[:k]
+    return [all_recipes[int(i)] for i in top_indices]
 
 
 def _get_candidate_recipes(

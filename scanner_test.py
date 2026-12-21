@@ -528,7 +528,7 @@ class ScannerTest(absltest.TestCase):
     def test_parse_video_cap_grab_parity(self):
         # Verify cap.grab() frame skipping yields the exact same row count as reading all frames.
         rows_grab = catalog.parse_video('examples/extra/catalog_twopage.mp4')
-        self.assertEqual(len(rows_grab), 1320)
+        self.assertEqual(len(rows_grab), 1322)
 
     def test_storage_scan_and_details(self):
         res = scanner.scan_media('examples/extra/storage_sample.mp4')
@@ -539,8 +539,9 @@ class ScannerTest(absltest.TestCase):
         self.assertIsNotNone(res.details)
         assert res.details is not None
         self.assertEqual(len(res.details), 88)
-        self.assertEqual(sum(d['count'] for d in res.details), 98)
+        self.assertEqual(sum(d['count'] for d in res.details), 415)
         self.assertIn({'name': 'Bath-towel wrap', 'variant': 'Green', 'pattern': '', 'count': 1}, res.details)
+        self.assertIn({'name': 'Tree branch', 'variant': '', 'pattern': '', 'count': 89}, res.details)
 
         res_ja = scanner.scan_media('examples/extra/storage_sample.mp4', locale='ja-jp')
         self.assertEqual(res_ja.locale, 'ja-jp')
@@ -565,9 +566,28 @@ class ScannerTest(absltest.TestCase):
         # Place distinct ink at y=160-25=135 (centered in row 160 -> 120:155)
         frame[130:142, 20:120] = 30
         rows = list(catalog._parse_frame(frame, for_sale=False))
-        self.assertEqual(len(rows), 8)
+        self.assertEqual(len(rows), 9)
         # Row corresponding to y=160 (index 2: 53, 107, 160) should contain the ink cleanly centered.
         self.assertLess(int(rows[2][10:22, 20:120].mean()), 60)
+
+    def test_critters_keeps_red_sea_creatures_and_recipes_rejects_shifted_blank(self):
+        # Regression: bright red sea creatures (sea pineapple R_min=104, sea star R_min=101)
+        # must not be filtered as blank boxes, while cream empty slots are still dropped.
+        db = critters._get_critter_db()[critters.CritterType.SEA_CREATURES]
+        by_name = {c.critter_name: c.img for c in db}
+        for target in ('sea pineapple', 'sea star'):
+            ic = by_name[target].view(critters.CritterIcon)
+            ic.critter_type = critters.CritterType.SEA_CREATURES
+            self.assertEqual(len(critters._remove_blanks([ic])), 1)
+        blank = numpy.full((80, 80, 3), (185, 225, 232), dtype=numpy.uint8).view(critters.CritterIcon)
+        blank.critter_type = critters.CritterType.SEA_CREATURES
+        self.assertEqual(critters._remove_blanks([blank]), [])
+
+        # Regression: color-shifted empty beige DIY slot (e.g. WebCodecs +6 shift) with cursor
+        # in the bottom-left corner must be rejected as blank instead of matching 'flour'.
+        shifted_blank = numpy.full((112, 112, 3), (200, 228, 234), dtype=numpy.uint8)
+        shifted_blank[80:, :25] = 40  # Simulated cursor outline in bottom-left corner.
+        self.assertTrue(recipes._is_blank_card(shifted_blank))
 
     def test_crop_black_bars_and_dimmed_color_match(self):
         import common

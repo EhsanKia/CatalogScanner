@@ -1,5 +1,6 @@
 from common import ScanMode, ScanResult, circular_phase, color_match, crop_720p_roi, slice_720p
 
+import base64
 import collections
 import functools
 import gzip
@@ -48,6 +49,18 @@ class _StorageEmbedEngine:
         self.names: List[str] = meta['names']
         self.rows: List[List[Any]] = meta['rows']
         self.locales: Dict[str, List[str]] = meta['locales']
+        self.max_stack: Dict[int, int] = {int(k): int(v) for k, v in meta.get('max_stack', {}).items()}
+        digits_b64 = meta.get('stack_digits')
+        if digits_b64:
+            raw_digits = numpy.frombuffer(base64.b64decode(digits_b64), dtype=numpy.uint8).reshape(10, 18 * 12)
+            self.digit_f32: Optional[numpy.ndarray] = raw_digits.astype(numpy.float32)
+            d_zm = self.digit_f32 - self.digit_f32.mean(axis=1, keepdims=True)
+            self.digit_unit: Optional[numpy.ndarray] = d_zm / numpy.maximum(
+                1e-6, numpy.linalg.norm(d_zm, axis=1, keepdims=True)
+            )
+        else:
+            self.digit_f32 = None
+            self.digit_unit = None
 
         db_int8 = numpy.load(db_path)['embs']
         db_f32 = db_int8.astype(numpy.float32) * (1.0 / 127.0)
@@ -81,6 +94,54 @@ class _StorageEmbedEngine:
         for start in range(0, n, _BATCH_SIZE):
             out[start:start + _BATCH_SIZE] = self.sess.run(None, {'images': x[start:start + _BATCH_SIZE]})[0]
         return out
+
+    def _match_digit_slot(
+        self,
+        gray_tile: numpy.ndarray,
+        cx: int,
+        cy: int,
+        allowed_digits: range,
+    ) -> Tuple[int, float, float]:
+        assert self.digit_f32 is not None and self.digit_unit is not None
+        best_d, best_ncc, best_l1 = -1, -1.0, 999.0
+        for dy in (-1, 0, 1):
+            y0 = cy - 9 + dy
+            for dx in (-1, 0, 1):
+                x0 = cx - 6 + dx
+                patch = gray_tile[y0:y0 + 18, x0:x0 + 12].reshape(-1).astype(numpy.float32)
+                p_zm = patch - patch.mean()
+                nrm = float(numpy.linalg.norm(p_zm))
+                if nrm < 120.0:
+                    continue
+                p_unit = p_zm / nrm
+                for d in allowed_digits:
+                    ncc = float(numpy.dot(self.digit_unit[d], p_unit))
+                    if ncc > best_ncc:
+                        l1 = float(numpy.abs(self.digit_f32[d] - patch).mean())
+                        if l1 < 38.0:
+                            best_ncc = ncc
+                            best_l1 = l1
+                            best_d = d
+        return best_d, best_ncc, best_l1
+
+    def read_stack_count(self, tile: numpy.ndarray, name_id: int) -> int:
+        """Reads the 2..99 stack quantity badge from a stackable item tile, defaulting to 1."""
+        max_stack = self.max_stack.get(name_id, 1)
+        if max_stack <= 1 or self.digit_f32 is None or self.digit_unit is None:
+            return 1
+        gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+        if max_stack >= 10:
+            max_tens = min(9, max_stack // 10)
+            d1, n1, l1 = self._match_digit_slot(gray, 65, 74, range(1, max_tens + 1))
+            d2, n2, l2 = self._match_digit_slot(gray, 79, 74, range(0, 10))
+            if d1 >= 1 and d2 >= 0 and n1 >= 0.78 and n2 >= 0.78 and l1 < 35.0 and l2 < 35.0:
+                val = d1 * 10 + d2
+                if 10 <= val <= max_stack:
+                    return val
+        d0, n0, l0 = self._match_digit_slot(gray, 72, 74, range(2, min(9, max_stack) + 1))
+        if d0 >= 2 and n0 >= 0.80 and l0 < 32.0:
+            return d0
+        return 1
 
     def match_icons(
         self,
@@ -130,7 +191,7 @@ class _StorageEmbedEngine:
                 logging.warning('Rejected storage tile with cosine similarity %.3f (closest: %s)', sim, closest)
                 unmatched.append(f'{closest}?s={sim:.2f}')
                 continue
-            counts[(name_id, variant, pattern)] += 1
+            counts[(name_id, variant, pattern)] += self.read_stack_count(tile, name_id)
 
         details: List[Dict[str, Any]] = []
         for (name_id, variant, pattern), cnt in counts.items():
@@ -171,14 +232,95 @@ def scan(video_file: str, locale: str = 'en-us') -> ScanResult:
     )
 
 
+def _scrollbar_center(frame: numpy.ndarray) -> Optional[float]:
+    """Returns the 720p vertical center of the yellow Home Storage scrollbar thumb, or None."""
+    sb_strip = slice_720p(frame, 170, 620, 1222, 1234)
+    if sb_strip.size == 0:
+        return None
+    ty = numpy.nonzero(sb_strip[:, :, 0].mean(axis=1) < 130.0)[0]
+    if len(ty) < 5:
+        return None
+    # Scale back to 720p coordinate space (0..450) when source isn't 720p.
+    return float(ty.mean()) * (450.0 / float(sb_strip.shape[0]))
+
+
+def _is_uniform_row(row: List[numpy.ndarray]) -> bool:
+    """Returns True when all 8 tiles in a row are visually identical (e.g. stacked NMTs/fruit)."""
+    if len(row) < 2:
+        return False
+    first = row[0]
+    for tile in row[1:]:
+        if float(cv2.absdiff(first, tile).mean()) >= 12.0:
+            return False
+    return True
+
+
+def _calibrate_sb_per_row(
+    segment: List[Tuple[Optional[float], List[Tuple[int, List[numpy.ndarray]]]]],
+) -> float:
+    """Estimates scrollbar px moved per grid row within a single storage tab segment."""
+    estimates: List[float] = []
+    n = len(segment)
+    for i in range(n):
+        sb_i, rows_i = segment[i]
+        if sb_i is None:
+            continue
+        for lag in (1, 2, 3):
+            if i + lag >= n:
+                break
+            sb_j, rows_j = segment[i + lag]
+            if sb_j is None:
+                continue
+            dsb = sb_j - sb_i
+            if abs(dsb) < 2.0 or abs(dsb) > 60.0:
+                continue
+            for yi, ti in rows_i:
+                if _is_uniform_row(ti):
+                    continue
+                ci = cv2.hconcat(ti)
+                for yj, tj in rows_j:
+                    dy_px = yi - yj
+                    if abs(dy_px) < 95 or (dsb * dy_px) <= 0:
+                        continue
+                    if float(cv2.absdiff(ci, cv2.hconcat(tj)).mean()) < 10.0:
+                        estimates.append(dsb / (dy_px / 127.0))
+    return float(numpy.median(estimates)) if len(estimates) >= 2 else 0.0
+
+
 def parse_video(filename: str) -> List[numpy.ndarray]:
     """Parses a whole video and returns images for all storage items found."""
+    segments: List[List[Tuple[Optional[float], List[Tuple[int, List[numpy.ndarray]]]]]] = []
+    cur_seg: List[Tuple[Optional[float], List[Tuple[int, List[numpy.ndarray]]]]] = []
+    prev_sb: Optional[float] = None
+
+    for frame, sb in _read_frames_with_scrollbar(filename):
+        rows_with_y = list(_parse_frame_with_y(frame))
+        if not rows_with_y:
+            continue
+        if prev_sb is not None and sb is not None and ((sb - prev_sb) < -25.0 or abs(sb - prev_sb) > 80.0):
+            if cur_seg:
+                segments.append(cur_seg)
+                cur_seg = []
+        cur_seg.append((sb, rows_with_y))
+        if sb is not None:
+            prev_sb = sb
+    if cur_seg:
+        segments.append(cur_seg)
+
     all_rows: List[numpy.ndarray] = []
-    for frame in _read_frames(filename):
-        for new_row in _parse_frame(frame):
-            if _is_duplicate_row(all_rows, new_row):
-                continue  # Skip non-moving frames
-            all_rows.extend(new_row)
+    for seg in segments:
+        sb_per_row = _calibrate_sb_per_row(seg)
+        seg_rows: List[numpy.ndarray] = []
+        seg_row_sbs: List[Optional[float]] = []
+        for sb, rows_with_y in seg:
+            for y, new_row in rows_with_y:
+                row_sb = (sb + (y / 127.0) * sb_per_row) if (sb is not None and sb_per_row > 0.0) else None
+                if _is_duplicate_row(seg_rows, new_row, row_sb=row_sb, row_sbs=seg_row_sbs, sb_per_row=sb_per_row):
+                    continue  # Skip non-moving frames
+                seg_rows.extend(new_row)
+                seg_row_sbs.append(row_sb)
+        all_rows.extend(seg_rows)
+
     icons = _remove_blanks(all_rows)
     assert icons, 'No storage items found, invalid video?'
     return icons
@@ -204,11 +346,11 @@ def translate_names(item_names: List[str], locale: str) -> List[str]:
     return [loc_table[name_to_id[n]] if n in name_to_id else n for n in item_names]
 
 
-def _read_frames(filename: str) -> Iterator[numpy.ndarray]:
-    """Parses frames of the given video and yields the 720p-normalized storage grid region."""
+def _read_frames_with_scrollbar(filename: str) -> Iterator[Tuple[numpy.ndarray, Optional[float]]]:
+    """Parses frames of the given video and yields (720p storage grid ROI, scrollbar thumb y)."""
     cap = cv2.VideoCapture(filename)
     fps = cap.get(cv2.CAP_PROP_FPS)
-    frame_step = max(4, round(fps / 7.5)) if fps >= 45.0 else 4
+    frame_step = max(2, round(fps / 15.0)) if fps >= 45.0 else 2
     seen_valid = False
     try:
         while True:
@@ -230,13 +372,19 @@ def _read_frames(filename: str) -> Iterator[numpy.ndarray]:
 
             seen_valid = True
             # Crop the region containing storage items at 720p-normalized coordinates.
-            yield crop_720p_roi(frame, 150, 675, 112, 1168)
+            yield crop_720p_roi(frame, 150, 675, 112, 1168), _scrollbar_center(frame)
     finally:
         cap.release()
 
 
-def _parse_frame(frame: numpy.ndarray) -> Iterator[List[numpy.ndarray]]:
-    """Parses an individual frame and extracts 100x100 item tiles from the storage grid."""
+def _read_frames(filename: str) -> Iterator[numpy.ndarray]:
+    """Parses frames of the given video and yields the 720p-normalized storage grid region."""
+    for roi, _ in _read_frames_with_scrollbar(filename):
+        yield roi
+
+
+def _parse_frame_with_y(frame: numpy.ndarray) -> Iterator[Tuple[int, List[numpy.ndarray]]]:
+    """Parses an individual frame and yields (row_y, 8x 100x100 item tiles)."""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     x_positions = list(range(0, 1056, 132))
 
@@ -267,14 +415,23 @@ def _parse_frame(frame: numpy.ndarray) -> Iterator[List[numpy.ndarray]]:
     y_positions = list(range(centroid, 525, 127))
 
     for y in y_positions:
-        if y + 127 > frame.shape[0]:
-            continue  # Past the bottom of the frame.
+        if y + 113 > frame.shape[0]:
+            continue  # Tile crop extends past the bottom of the frame.
         # Skip row when teal tooltip overlaps the inter-row gap below the tile crop.
-        tooltip = cv2.inRange(frame[y + 116:y + 127, :], (135, 160, 45), (205, 235, 120))
-        if tooltip.mean() > 6:
-            continue
+        tip_y1 = y + 116
+        tip_y2 = min(frame.shape[0], y + 127)
+        if tip_y2 > tip_y1:
+            tooltip = cv2.inRange(frame[tip_y1:tip_y2, :], (135, 160, 45), (205, 235, 120))
+            if tooltip.mean() > 6:
+                continue
 
-        yield [frame[y + 13:y + 113, x + 16:x + 116] for x in x_positions]
+        yield y, [frame[y + 13:y + 113, x + 16:x + 116] for x in x_positions]
+
+
+def _parse_frame(frame: numpy.ndarray) -> Iterator[List[numpy.ndarray]]:
+    """Parses an individual frame and extracts 100x100 item tiles from the storage grid."""
+    for _, row in _parse_frame_with_y(frame):
+        yield row
 
 
 def _has_custom_badge(tile: numpy.ndarray) -> bool:
@@ -302,20 +459,33 @@ def _row_contrast(row_concat: numpy.ndarray) -> float:
     return float(numpy.abs(row_concat.astype(numpy.float32) - CREAM_BG_COLOR).mean())
 
 
-def _is_duplicate_row(all_rows: List[numpy.ndarray], new_row: List[numpy.ndarray]) -> bool:
+def _is_duplicate_row(
+    all_rows: List[numpy.ndarray],
+    new_row: List[numpy.ndarray],
+    row_sb: Optional[float] = None,
+    row_sbs: Optional[List[Optional[float]]] = None,
+    sb_per_row: float = 0.0,
+) -> bool:
     """Checks if the new row is the same as the previously seen rows."""
     if not new_row or len(all_rows) < len(new_row):
         return False
 
     new_concat = cv2.hconcat(new_row)
     new_has_cursor = bool(new_concat[-5:].min() < 50)
+    new_uniform = _is_uniform_row(new_row) if (row_sb is not None and sb_per_row > 0.0) else False
     new_c: Optional[float] = None
     new_diff: Optional[numpy.ndarray] = None
+    n_stored_rows = len(all_rows) // 8
     # Checks the last 4 rows for similarities to the newly added row.
-    for ind in [slice(-8, None), slice(-16, -8), slice(-24, -16), slice(-32, -24)]:
+    for row_back, ind in enumerate([slice(-8, None), slice(-16, -8), slice(-24, -16), slice(-32, -24)], start=1):
         old_slice = all_rows[ind]
         if len(old_slice) != len(new_row):
             continue
+        if new_uniform and row_sbs is not None and row_sb is not None and sb_per_row > 0.0:
+            old_row_idx = n_stored_rows - row_back
+            old_sb = row_sbs[old_row_idx] if 0 <= old_row_idx < len(row_sbs) else None
+            if old_sb is not None and abs(row_sb - old_sb) >= 0.78 * sb_per_row:
+                continue
         old_concat = cv2.hconcat(old_slice)
         is_match = float(cv2.absdiff(new_concat, old_concat).mean()) < 12.0
         is_fade_match = False

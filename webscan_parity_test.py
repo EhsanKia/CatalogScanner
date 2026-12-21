@@ -37,8 +37,8 @@ MODE_FRAME_STRIDE = {
     'music': 2,
     'catalog': 3,
     'recipes': 4,
-    'storage': 4,
-    'achievements': 4,
+    'storage': 2,
+    'achievements': 2,
     'reactions': 3,
 }
 

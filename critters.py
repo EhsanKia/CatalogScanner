@@ -299,7 +299,9 @@ def _remove_blanks(all_icons: List[CritterIcon]) -> List[CritterIcon]:
     """Remove all icons that show empty critter boxes."""
     filtered_icons = []
     for icon in all_icons:
-        if icon[20:60, 20:60, 2].min() > 100:
+        # Check minimum across all 3 BGR channels so bright red/orange critters
+        # (e.g. sea pineapple R_min=104, sea star R_min=101; both B_min=0) aren't dropped.
+        if icon[20:60, 20:60].min() > 100:
             continue
         filtered_icons.append(icon)
     return filtered_icons
