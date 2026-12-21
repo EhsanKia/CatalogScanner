@@ -665,6 +665,32 @@ class ScannerTest(absltest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'Failed to match achievements'):
             achievements.match_achievements([noise_card])
 
+    def test_achievements_out_of_order_seasonal_stamps(self):
+        import achievements
+        # Synthesize a Bug-Off! (#88) card with ONLY Slot #4 (top-right, 0.78, 0.54) stamped
+        # and Slots #1..#3 blank cream circles, matching lime-green Bug-Off! banner/background.
+        atlas = achievements._get_visual_atlas()
+        b88_rgb = atlas['b_arr'][88].reshape(16, 32, 3)
+        top_bgr = b88_rgb[:8].mean(axis=(0, 1))[::-1]
+        bot_bgr = b88_rgb[8:].mean(axis=(0, 1))[::-1]
+        card = numpy.empty((221, 364, 3), dtype=numpy.uint8)
+        card[:70, :] = numpy.clip(top_bgr, 0, 255).astype(numpy.uint8)
+        card[70:, :] = numpy.clip(bot_bgr, 0, 255).astype(numpy.uint8)
+        # Draw 4 blank cream circles at STAMP_SLOTS[4], then stamp only slot #4 (olive-green).
+        for rx, ry in achievements.STAMP_SLOTS[4]:
+            cv2.circle(card, (int(rx * 364), int(ry * 221)), 30, (233, 250, 251), -1)
+        # 0-stamp card must NOT match Bug-Off!
+        sc_empty = achievements._score_card_all(card, atlas)
+        self.assertTrue(sc_empty is None or float(sc_empty[88]) < 0.30)
+        # Now stamp slot #4 only (index 3) with a distinct seasonal stamp color
+        sx, sy = int(0.78 * 364), int(0.54 * 221)
+        cv2.rectangle(card, (sx - 24, sy - 24), (sx + 24, sy + 24), (40, 165, 110), -1)
+        details, _ = achievements.match_achievements([card])
+        self.assertEqual(len(details), 1)
+        self.assertEqual(details[0]['name'], 'Bug-Off!')
+        self.assertEqual(details[0]['tier'], 1)
+        self.assertEqual(details[0]['max_tier'], 4)
+
     def test_storage_blank_spinner_and_dedupe_guards(self):
         import storage
         # 1. Solid cream empty tile and yellow loading spinner are rejected by _remove_blanks.

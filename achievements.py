@@ -41,6 +41,25 @@ STAMP_SLOTS: Dict[int, Tuple[Tuple[float, float], ...]] = {
     6: ((0.14, 0.77), (0.28, 0.54), (0.42, 0.77), (0.57, 0.54), (0.71, 0.77), (0.86, 0.54)),
 }
 
+# Achievements whose stamp slots can be unlocked out of order (Slot #1 may be blank
+# while another slot is stamped, and/or seasonal slots use distinct colors and tilts):
+#   tier 2: #71 (island name) Icons (Flag / Tune)
+#   tier 4: #87 Fishing Tourney! (4 seasons), #88 Bug-Off! (4 months)
+#   tier 6: #95 Golden Milestone (6 golden tools)
+OUT_OF_ORDER_TIERS: Dict[int, Tuple[int, ...]] = {
+    2: (71,),
+    4: (87, 88),
+    6: (95,),
+}
+
+# Normalized (rx, ry) background-only checkpoints between stamp circles for each
+# out-of-order tier, used to verify the exact card slot layout without false positives.
+ANTI_SLOTS: Dict[int, Tuple[Tuple[float, float], ...]] = {
+    2: ((0.14, 0.56), (0.14, 0.80), (0.86, 0.56), (0.86, 0.80), (0.50, 0.50)),
+    4: ((0.15, 0.52), (0.41, 0.82), (0.59, 0.48), (0.78, 0.82), (0.87, 0.76)),
+    6: ((0.12, 0.48), (0.28, 0.86), (0.42, 0.48), (0.57, 0.86), (0.71, 0.48), (0.86, 0.86)),
+}
+
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 _ACHIEVEMENTS_PATH = os.path.join(_BASE_DIR, 'achievements', 'names.json')
 _TEMPLATES_PATH = os.path.join(_BASE_DIR, 'achievements', 'templates.bin.gz')
@@ -247,6 +266,59 @@ def _score_card_all(card_bgr: numpy.ndarray, atlas: Dict[str, Any]) -> Optional[
         ncc = atlas['s_unit'][idxs] @ (s_zm / nrm)
         l1_s = numpy.abs(atlas['s_arr'][idxs] - s_vec).mean(axis=1)
         scores[idxs] = ncc - 0.012 * l1_s - 0.015 * l1_b_all[idxs]
+
+    # Layout + banner scoring for out-of-order stamp achievements (#71, #87, #88, #95)
+    # where Slot #1 may be blank or seasonal stamps have distinct colors/angles.
+    if any(
+        min(float(l1_b_all[idx]) for idx in cand_idxs) <= 18.0
+        for cand_idxs in OUT_OF_ORDER_TIERS.values()
+    ):
+        m_l = card_rgb[int(h * 0.44):int(h * 0.86), int(w * 0.035):int(w * 0.075)].reshape(-1, 3)
+        m_r = card_rgb[int(h * 0.44):int(h * 0.86), int(w * 0.925):int(w * 0.965)].reshape(-1, 3)
+        bg_med = numpy.median(numpy.vstack([m_l, m_r]), axis=0).astype(numpy.float32)
+        gray = cv2.cvtColor(card_bgr, cv2.COLOR_BGR2GRAY)
+        hsv = cv2.cvtColor(card_bgr, cv2.COLOR_BGR2HSV)
+        half_s = max(9, int(min(w, h) * 0.055))
+        half_a = max(6, int(min(w, h) * 0.035))
+
+        for t, cand_idxs in OUT_OF_ORDER_TIERS.items():
+            if min(float(l1_b_all[idx]) for idx in cand_idxs) > 18.0:
+                continue
+            filled = 0
+            min_sd = 1e9
+            for rx, ry in STAMP_SLOTS[t]:
+                cx, cy = int(rx * w), int(ry * h)
+                y1, y2 = max(0, cy - half_s), min(h, cy + half_s)
+                x1, x2 = max(0, cx - half_s), min(w, cx + half_s)
+                if y2 <= y1 or x2 <= x1:
+                    min_sd = 0.0
+                    break
+                patch = card_rgb[y1:y2, x1:x2].astype(numpy.float32)
+                d = float(numpy.linalg.norm(patch - bg_med, axis=2).mean())
+                if d < min_sd:
+                    min_sd = d
+                p10_g = float(numpy.percentile(gray[y1:y2, x1:x2], 10))
+                mean_s = float(hsv[y1:y2, x1:x2, 1].mean())
+                if p10_g < 195.0 or mean_s > 35.0:
+                    filled += 1
+            if filled < 1 or min_sd < 35.0:
+                continue
+            a_sum = 0.0
+            a_slots = ANTI_SLOTS[t]
+            for rx, ry in a_slots:
+                cx, cy = int(rx * w), int(ry * h)
+                y1, y2 = max(0, cy - half_a), min(h, cy + half_a)
+                x1, x2 = max(0, cx - half_a), min(w, cx + half_a)
+                patch = card_rgb[y1:y2, x1:x2].astype(numpy.float32)
+                a_sum += float(numpy.linalg.norm(patch - bg_med, axis=2).mean())
+            mean_ad = a_sum / len(a_slots)
+            if mean_ad > 24.0 or min_sd < 2.2 * mean_ad:
+                continue
+            any_ink = True
+            for idx in cand_idxs:
+                layout_sc = 0.85 - 0.025 * float(l1_b_all[idx]) - 0.008 * mean_ad
+                if layout_sc > scores[idx]:
+                    scores[idx] = layout_sc
 
     return scores if any_ink else None
 
