@@ -240,8 +240,18 @@ def _scrollbar_center(frame: numpy.ndarray) -> Optional[float]:
     ty = numpy.nonzero(sb_strip[:, :, 0].mean(axis=1) < 130.0)[0]
     if len(ty) < 5:
         return None
+    # Isolate the largest contiguous run (allowing <= 2px gaps) so stray dark pixels at the
+    # very top/bottom edge of the track (e.g. y=449 after 1080p->720p resize) never skew the center.
+    splits = numpy.nonzero(numpy.diff(ty) > 3)[0]
+    best_run = ty
+    if len(splits) > 0:
+        starts = [0] + [int(s) + 1 for s in splits]
+        ends = [int(s) + 1 for s in splits] + [len(ty)]
+        best_run = max((ty[a:b] for a, b in zip(starts, ends)), key=len)
+    if len(best_run) < 5:
+        return None
     # Scale back to 720p coordinate space (0..450) when source isn't 720p.
-    return float(ty.mean()) * (450.0 / float(sb_strip.shape[0]))
+    return float(best_run.mean()) * (450.0 / float(sb_strip.shape[0]))
 
 
 def _is_uniform_row(row: List[numpy.ndarray]) -> bool:
@@ -284,7 +294,33 @@ def _calibrate_sb_per_row(
                         continue
                     if float(cv2.absdiff(ci, cv2.hconcat(tj)).mean()) < 10.0:
                         estimates.append(dsb / (dy_px / 127.0))
-    return float(numpy.median(estimates)) if len(estimates) >= 2 else 0.0
+    if len(estimates) >= 2:
+        return float(numpy.median(estimates))
+
+    # Fallback for 100%-uniform storage tabs (e.g. an entire tab filled with one item):
+    # unwrap consecutive row phase mod 127px against scrollbar movement to calibrate sb_per_row.
+    tot_dsb = 0.0
+    tot_dphi = 0.0
+    n_steps = 0
+    for i in range(n - 1):
+        sb1, r1 = segment[i]
+        sb2, r2 = segment[i + 1]
+        if sb1 is None or sb2 is None or not r1 or not r2:
+            continue
+        dsb = sb2 - sb1
+        if abs(dsb) < 0.5 or abs(dsb) > 45.0:
+            continue
+        p1 = r1[0][0] % 127
+        p2 = r2[0][0] % 127
+        dphi = ((p1 - p2) % 127) if dsb > 0 else ((p2 - p1) % 127)
+        if dphi < 5 or dphi > 118:
+            continue
+        tot_dsb += abs(dsb)
+        tot_dphi += float(dphi)
+        n_steps += 1
+    if n_steps >= 3 and tot_dphi >= 127.0:
+        return tot_dsb / (tot_dphi / 127.0)
+    return 0.0
 
 
 def parse_video(filename: str) -> List[numpy.ndarray]:

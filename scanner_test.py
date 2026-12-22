@@ -691,6 +691,33 @@ class ScannerTest(absltest.TestCase):
         self.assertEqual(details[0]['tier'], 1)
         self.assertEqual(details[0]['max_tier'], 4)
 
+    def test_achievements_rejects_zero_stamp_icons_card(self):
+        import achievements
+        atlas = achievements._get_visual_atlas()
+        b71_rgb = atlas['b_arr'][71].reshape(16, 32, 3)
+        top_bgr = b71_rgb[:8].mean(axis=(0, 1))[::-1]
+        bot_bgr = b71_rgb[8:].mean(axis=(0, 1))[::-1]
+        card = numpy.empty((221, 364, 3), dtype=numpy.uint8)
+        card[:70, :] = numpy.clip(top_bgr, 0, 255).astype(numpy.uint8)
+        card[70:, :] = numpy.clip(bot_bgr, 0, 255).astype(numpy.uint8)
+        for rx, ry in achievements.STAMP_SLOTS[2]:
+            cv2.circle(card, (int(rx * 364), int(ry * 221)), 34, (233, 250, 251), -1)
+        self.assertIsNone(achievements._score_card_all(card, atlas))
+        self.assertEqual(achievements._count_filled_stamps_raw(card, 2), 0)
+
+    def test_storage_uniform_tab_phase_calibration(self):
+        import storage
+        tile = numpy.full((100, 100, 3), (120, 180, 220), dtype=numpy.uint8)
+        unif_row = [tile.copy() for _ in range(8)]
+        # Simulate scrolling 6 rows down at 0.5 rows/frame with true sb_per_row = 6.0 px/row.
+        seg = []
+        for k in range(12):
+            sb = 40.0 + k * 3.0
+            y0 = int((1270 - k * 63) % 127)
+            seg.append((sb, [(y0, unif_row), (y0 + 127, unif_row)]))
+        cal = storage._calibrate_sb_per_row(seg)
+        self.assertAlmostEqual(cal, 6.0476, places=2)
+
     def test_storage_blank_spinner_and_dedupe_guards(self):
         import storage
         # 1. Solid cream empty tile and yellow loading spinner are rejected by _remove_blanks.

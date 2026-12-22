@@ -157,7 +157,7 @@ def parse_video_rows(filename: str) -> List[Dict[str, Any]]:
                     for ci in range(3)
                     if row_thumbs[ci] is not None and kept_rows[ri]['thumbs'][ci] is not None
                 ]
-                if diffs and (sum(diffs) / len(diffs)) < 7.0:
+                if diffs and (sum(diffs) / len(diffs)) < 7.0 and max(diffs) < 12.0:
                     dup_idx = ri
                     break
 
@@ -198,15 +198,17 @@ def parse_video(filename: str) -> List[numpy.ndarray]:
     return cards
 
 
-def count_filled_stamps(card: numpy.ndarray, max_tier: int) -> int:
-    """Counts filled (colored/dated) stamp slots vs blank cream-white circles on an achievement card."""
+def _count_filled_stamps_raw(card: numpy.ndarray, max_tier: int) -> int:
+    """Counts filled (colored/dated) stamp slots (0..max_tier) vs blank cream circles."""
     slots = STAMP_SLOTS.get(max_tier)
     if not slots:
         return 1
     h, w = card.shape[:2]
     gray = cv2.cvtColor(card, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(card, cv2.COLOR_BGR2HSV)
-    half = max(10, int(min(w, h) * 0.065))
+    # Use 0.09 radius so stamps with pale/white centers (e.g. shovel blade on Rock-Splitting
+    # Champ) still capture surrounding dark stamp ink while staying inside blank cream circles.
+    half = max(10, int(min(w, h) * 0.09))
 
     filled = 0
     for rx, ry in slots:
@@ -221,7 +223,12 @@ def count_filled_stamps(card: numpy.ndarray, max_tier: int) -> int:
         mean_sat = float(patch_s.mean())
         if p10_gray < 195.0 or mean_sat > 35.0:
             filled += 1
-    return max(1, min(max_tier, filled))
+    return min(max_tier, filled)
+
+
+def count_filled_stamps(card: numpy.ndarray, max_tier: int) -> int:
+    """Counts filled (colored/dated) stamp slots vs blank cream-white circles on an achievement card."""
+    return max(1, _count_filled_stamps_raw(card, max_tier))
 
 
 def _score_card_all(card_bgr: numpy.ndarray, atlas: Dict[str, Any]) -> Optional[numpy.ndarray]:
@@ -247,9 +254,24 @@ def _score_card_all(card_bgr: numpy.ndarray, atlas: Dict[str, Any]) -> Optional[
     any_ink = False
     half_x = max(16, int(w * 0.088))
     half_y = max(16, int(h * 0.145))
+    gray = cv2.cvtColor(card_bgr, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(card_bgr, cv2.COLOR_BGR2HSV)
+    half_fill = max(10, int(min(w, h) * 0.09))
+
+    def _slot_is_filled(rx: float, ry: float) -> bool:
+        cx, cy = int(rx * w), int(ry * h)
+        y1, y2 = max(0, cy - half_fill), min(h, cy + half_fill)
+        x1, x2 = max(0, cx - half_fill), min(w, cx + half_fill)
+        if y2 <= y1 or x2 <= x1:
+            return False
+        return float(numpy.percentile(gray[y1:y2, x1:x2], 10)) < 195.0 or float(hsv[y1:y2, x1:x2, 1].mean()) > 35.0
 
     for t, idxs in atlas['by_tier'].items():
         if len(idxs) == 0:
+            continue
+        # Reject 0-stamp cards (e.g. unachieved Icons 0/2 or Roost 0/5 with blank cream circles).
+        check_slots = STAMP_SLOTS[t] if t in OUT_OF_ORDER_TIERS else (STAMP_SLOTS[t][0],)
+        if not any(_slot_is_filled(rx, ry) for rx, ry in check_slots):
             continue
         rx, ry = STAMP_SLOTS[t][0]
         cx, cy = int(rx * w), int(ry * h)
@@ -276,8 +298,6 @@ def _score_card_all(card_bgr: numpy.ndarray, atlas: Dict[str, Any]) -> Optional[
         m_l = card_rgb[int(h * 0.44):int(h * 0.86), int(w * 0.035):int(w * 0.075)].reshape(-1, 3)
         m_r = card_rgb[int(h * 0.44):int(h * 0.86), int(w * 0.925):int(w * 0.965)].reshape(-1, 3)
         bg_med = numpy.median(numpy.vstack([m_l, m_r]), axis=0).astype(numpy.float32)
-        gray = cv2.cvtColor(card_bgr, cv2.COLOR_BGR2GRAY)
-        hsv = cv2.cvtColor(card_bgr, cv2.COLOR_BGR2HSV)
         half_s = max(9, int(min(w, h) * 0.055))
         half_a = max(6, int(min(w, h) * 0.035))
 
@@ -351,20 +371,27 @@ def _align_flat_cards(
         sc_adj = sc.astype(numpy.float64) - skip_cost
         best_chain[k] = numpy.maximum(best_chain[k], sc_adj)
 
-        for pk in range(max(0, k - 12), k):
+        for pk in range(max(0, k - 16), k):
             ds = slots[k] - slots[pk]
             if ds <= 0:
                 continue
             prev_row = best_chain[pk]
-            # Vectorized transition: diff[a, pa] = a - pa for pa < a <= pa + ds + 13
+            # Vectorized transition: allow larger column-preserving forward jumps
+            # when sparse unlocked grids collapse consecutive all-locked rows.
             diff = idx_n[:, None] - idx_n[None, :]
-            valid = (diff >= 1) & (diff < ds + 14) & (prev_row[None, :] > neg / 2)
+            same_col_skip = (diff > ds) & (((diff - ds) % 3) == 0)
+            valid = (diff >= 1) & ((diff < ds + 14) | same_col_skip) & (prev_row[None, :] > neg / 2)
             if not valid.any():
                 continue
+            fwd_pen = numpy.where(
+                same_col_skip,
+                numpy.maximum(-0.45, -0.06 * (diff - ds)),
+                -0.14 * (diff - ds),
+            )
             trans = numpy.where(
                 diff == ds,
                 0.65,
-                numpy.where(diff > ds, -0.14 * (diff - ds), -0.25 * (ds - diff)),
+                numpy.where(diff > ds, fwd_pen, -0.25 * (ds - diff)),
             )
             cand_mat = numpy.where(valid, prev_row[None, :] + trans, neg)
             best_pa = numpy.argmax(cand_mat, axis=1)
@@ -421,7 +448,9 @@ def match_achievement_rows(rows: List[Dict[str, Any]]) -> Tuple[List[Dict[str, A
             continue
         name = atlas['names'][ach_idx]
         max_tier = atlas['tiers'][ach_idx]
-        tier = count_filled_stamps(card, max_tier)
+        tier = _count_filled_stamps_raw(card, max_tier)
+        if tier == 0:
+            continue
         if name not in best_tiers or tier > best_tiers[name]:
             best_tiers[name] = tier
 
@@ -453,7 +482,9 @@ def match_achievements(
         if s1 >= 0.45 or (s1 >= 0.30 and s1 - s2 >= 0.12):
             name = atlas['names'][best_i]
             max_tier = atlas['tiers'][best_i]
-            tier = count_filled_stamps(card, max_tier)
+            tier = _count_filled_stamps_raw(card, max_tier)
+            if tier == 0:
+                continue
             if name not in best_tiers or tier > best_tiers[name]:
                 best_tiers[name] = tier
 
