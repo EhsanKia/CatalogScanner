@@ -524,6 +524,15 @@ def _is_duplicate_row(
                 continue
         old_concat = cv2.hconcat(old_slice)
         is_match = float(cv2.absdiff(new_concat, old_concat).mean()) < 12.0
+        if is_match:
+            # Guard against distinct boundary rows sharing 5/8 tiles (e.g. [Wasp x2, Boot x6]
+            # vs [Boot x7, Empty can]): if >= 3 individual tiles differ strongly, keep both rows.
+            diff_tiles = sum(
+                1 for a, b in zip(new_row, old_slice)
+                if float(cv2.absdiff(a, b).mean()) >= 18.0
+            )
+            if diff_tiles >= 3:
+                is_match = False
         is_fade_match = False
         if not is_match:
             # Check if one row is a mid-fade alpha-blended version of the same row:

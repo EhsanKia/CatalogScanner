@@ -37,6 +37,8 @@ flags.DEFINE_bool('for_sale', False,
                   'If true, the scanner will skip items that are not for sale.')
 flags.DEFINE_enum('mode', 'auto', ['auto'] + list(SCANNERS),
                   'The type of catalog to scan. Auto tries to detect from the media frames.')
+flags.DEFINE_bool('details', False,
+                  'If true, also prints storage counts/variants and achievement tiers.')
 
 
 def _check_video_duration(filename: str) -> None:
@@ -164,7 +166,25 @@ def main(argv):
 
     result_count, result_mode = len(result.items), result.mode.name.lower()
     print(f'Found {result_count} items in {result_mode} [{result.locale}]')
-    print('\n'.join(result.items))
+    if FLAGS.details and result.details:
+        print('\n'.join(_format_details(result.details)))
+    else:
+        print('\n'.join(result.items))
+
+
+def _format_details(details) -> list:
+    """Formats structured scan details (achievement tiers, storage counts/variants) for CLI output."""
+    lines = []
+    for detail in details:
+        if 'tier' in detail:
+            lines.append(f"{detail['name']} ({detail['tier']}/{detail['max_tier']})")
+        elif 'count' in detail:
+            extra = ', '.join(p for p in (detail.get('variant', ''), detail.get('pattern', '')) if p)
+            label = f"{detail['name']} ({extra})" if extra else detail['name']
+            lines.append(f"{label} x{detail['count']}")
+        else:
+            lines.append(str(detail.get('name', detail)))
+    return lines
 
 
 if __name__ == "__main__":

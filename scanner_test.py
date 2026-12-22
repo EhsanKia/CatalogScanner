@@ -178,9 +178,9 @@ class ScannerTest(absltest.TestCase):
             },
             locale='ko-kr',
         )
-        for expected in ('TOY 오디오', 'TOY 피규어', '광장의 커피 잔', '닻 장식', '빨랫대야', '짐 볼', '헬로 티셔츠'):
+        for expected in ('TOY 오디오', 'TOY 피규어', '광장의 커피 잔', '닻 장식', '분수', '빨랫대야', '짐 볼', '헬로 티셔츠'):
             self.assertIn(expected, ko_matched)
-        self.assertEqual(ko_unmatched, ['분추', '불', '이스터 풍선 6'])
+        self.assertEqual(ko_unmatched, ['불', '이스터 풍선 6'])
 
         tw_matched, tw_unmatched = catalog.match_items(
             {
@@ -717,6 +717,29 @@ class ScannerTest(absltest.TestCase):
             seg.append((sb, [(y0, unif_row), (y0 + 127, unif_row)]))
         cal = storage._calibrate_sb_per_row(seg)
         self.assertAlmostEqual(cal, 6.0476, places=2)
+
+        # Distinct boundary rows sharing 5/8 tiles (3 tiles differing strongly) must not merge.
+        a = numpy.full((100, 100, 3), (200, 200, 200), dtype=numpy.uint8)
+        b = numpy.full((100, 100, 3), (120, 120, 120), dtype=numpy.uint8)
+        c = numpy.full((100, 100, 3), (170, 170, 170), dtype=numpy.uint8)
+        row1 = [b.copy(), b.copy(), a.copy(), a.copy(), a.copy(), a.copy(), a.copy(), a.copy()]
+        row2 = [a.copy(), a.copy(), a.copy(), a.copy(), a.copy(), a.copy(), a.copy(), c.copy()]
+        self.assertFalse(storage._is_duplicate_row(list(row1), row2))
+
+    def test_ko_two_syllable_matching_and_cli_details(self):
+        # 2-syllable single confusable jamo substitution matches uniquely; 1-syllable & non-Hangul rejected.
+        self.assertEqual(catalog._match_ko_two_syllable('분추'), '분수')
+        self.assertIsNone(catalog._match_ko_two_syllable('불'))
+        self.assertIsNone(catalog._match_ko_two_syllable('70'))
+        # CLI --details formatter covers achievement tiers and storage counts/variants.
+        self.assertEqual(
+            scanner._format_details([
+                {'name': 'Bug-Off!', 'tier': 1, 'max_tier': 4},
+                {'name': 'Nook Miles Ticket', 'variant': '', 'pattern': '', 'count': 5200},
+                {'name': 'Aluminoid', 'variant': 'Black', 'pattern': '', 'count': 2},
+            ]),
+            ['Bug-Off! (1/4)', 'Nook Miles Ticket x5200', 'Aluminoid (Black) x2'],
+        )
 
     def test_storage_blank_spinner_and_dedupe_guards(self):
         import storage

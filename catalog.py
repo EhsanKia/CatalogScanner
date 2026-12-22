@@ -667,20 +667,61 @@ def _cjk_char_cost(a: str, b: str, locale: str) -> float:
     return 0.35 if b in _ZH_VISUAL_CONFUSIONS.get(a, ()) else 1.0
 
 
-def _cjk_similarity(a: str, b: str, locale: str) -> float:
-    """Computes normalized 0-100 similarity from confusion-weighted Levenshtein distance."""
-    na, nb = len(a), len(b)
-    max_len = max(na, nb)
-    if max_len == 0:
-        return 100.0
+def _cjk_distance(a: str, b: str, locale: str) -> float:
+    """Computes confusion-weighted Levenshtein distance for two CJK comparison tokens."""
+    nb = len(b)
     prev = [float(j) for j in range(nb + 1)]
-    for i, ca in enumerate(a, 1):
-        curr = [float(i)]
+    for ca in a:
+        curr = [prev[0] + 1.0]
         for j, cb in enumerate(b, 1):
             sub = prev[j - 1] + (0.0 if ca == cb else _cjk_char_cost(ca, cb, locale))
             curr.append(min(prev[j] + 1.0, curr[j - 1] + 1.0, sub))
         prev = curr
-    return 100.0 * (1.0 - prev[nb] / max_len)
+    return prev[nb]
+
+
+def _cjk_similarity(a: str, b: str, locale: str) -> float:
+    """Computes normalized 0-100 similarity from confusion-weighted Levenshtein distance."""
+    max_len = max(len(a), len(b))
+    if max_len == 0:
+        return 100.0
+    return 100.0 * (1.0 - _cjk_distance(a, b, locale) / max_len)
+
+
+@functools.lru_cache(maxsize=1)
+def _get_ko_short_pool() -> Tuple[Tuple[str, str, int], ...]:
+    """Cached (name, jamo_repr, syllable_len) pool for 1..3-syllable Korean item names."""
+    _, item_repr, _, _ = _get_cjk_search_index('ko-kr')
+    pool = []
+    for name, rep in item_repr:
+        slen = len(_normalize_cjk_for_match(name, 'ko-kr').replace(' ', ''))
+        if 1 <= slen <= 3:
+            pool.append((name, rep, slen))
+    return tuple(pool)
+
+
+def _match_ko_two_syllable(norm_clean: str) -> Optional[str]:
+    """Matches a 2-syllable Korean OCR string if exactly one 2-syllable item is a single
+    confusable jamo substitution away (cost 0.3) and no other item is within 1 full jamo edit."""
+    key = norm_clean.replace(' ', '')
+    if len(key) != 2 or not all('\uac00' <= ch <= '\ud7a3' for ch in key):
+        return None
+    q_rep = _to_ko_jamo(key)
+    hit_name: Optional[str] = None
+    hit_03_cnt = 0
+    near_10_cnt = 0
+    for name, rep, slen in _get_ko_short_pool():
+        if abs(len(rep) - len(q_rep)) > 1:
+            continue
+        dist = _cjk_distance(q_rep, rep, 'ko-kr')
+        if dist <= 1.05:
+            near_10_cnt += 1
+            if near_10_cnt > 1:
+                return None
+            if dist <= 0.35 and slen == 2:
+                hit_name = name
+                hit_03_cnt += 1
+    return hit_name if (hit_03_cnt == 1 and near_10_cnt == 1) else None
 
 
 def _cjk_index_tokens(text: str, locale: str) -> Set[str]:
@@ -723,7 +764,7 @@ def _match_cjk_item(norm_clean: str, locale: str) -> Optional[str]:
     """Runs Pass-2 confusion-aware matching for a CJK OCR string and returns best match if valid."""
     q_len = len(norm_clean)
     if q_len <= 2:
-        return None
+        return _match_ko_two_syllable(norm_clean) if locale == 'ko-kr' else None
 
     _, item_repr, inv_index, rf_targets = _get_cjk_search_index(locale)
     cutoff, min_margin, high_conf = _fuzzy_thresholds(q_len)
